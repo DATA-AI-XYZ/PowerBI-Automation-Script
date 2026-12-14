@@ -1,6 +1,6 @@
 # SharedResource/Scripts
 
-23 PowerShell scripts, grouped below by job. Most read their settings from parameters or Azure DevOps pipeline variables; none store credentials.
+25 PowerShell scripts, grouped below by job. Most read their settings from parameters or Azure DevOps pipeline variables; none store credentials.
 
 Back to [SharedResource](../README.md) or the [package README](../../README.md).
 
@@ -9,6 +9,7 @@ Back to [SharedResource](../README.md) or the [package README](../../README.md).
 | [Sign-in](#sign-in) | 4 |
 | [Scaffolding and migration](#scaffolding-and-migration) | 4 |
 | [Model extraction and comparison](#model-extraction-and-comparison) | 4 |
+| [Model deployment](#model-deployment) | 2 |
 | [Azure DevOps pipeline setup](#azure-devops-pipeline-setup) | 8 |
 | [Capacity and gateway](#capacity-and-gateway) | 3 |
 
@@ -50,6 +51,23 @@ Methods 1 to 3 need Power BI Desktop on the agent. Method 5 works on Microsoft-h
 **`Extract-BimNative.ps1`** unzips the PBIX and tries to decompress the data model with .NET only. Most modern PBIX files use XPress9 compression, which this cannot read, so treat it as a last resort.
 
 **`Compare-SemanticModels.ps1`** compares two `.bim` files (pull request branch against main) by tables, columns, measures, relationships and roles, and writes `model-diff-report.md`. `pr-model-diff-template.yml` runs it.
+
+## Model deployment
+
+**`Deploy-TmdlSemanticModel.ps1`** deploys a TMDL model (a PBIP `<Name>.SemanticModel` folder, its `definition` folder, or any folder with `model.tmdl`) to a workspace through the XMLA endpoint, as a service principal. If a model with that name exists, its definition is replaced and tables whose definition is unchanged keep their data; if not, the model is created. `-Parameters @{ Name = 'value' }` sets Power Query parameter values first, `-Refresh` runs a full refresh afterwards.
+
+1. Check the model without signing in: `-Mode dry-run`. It prints what it would deploy and where, and writes `<Name>.tmsl.json` for review.
+2. Deploy: pass `-TenantId`, `-ClientId` and `-ClientSecret` (`SecureString`). The default mode is `deploy`, or the `RUN_MODE` environment variable.
+
+Needs the SqlServer module (installed for the current user if missing), a workspace on Premium, Fabric or PPU capacity with XMLA read-write on, and the service principal as Contributor or higher. A new model has no data and no data source credentials: set credentials or a gateway binding, then refresh.
+
+**`Deploy-SemanticViewYaml.ps1`** starts one step earlier, from a Snowflake semantic view. It runs the Semantic View Converter command line on the view's YAML export, then runs `Deploy-TmdlSemanticModel.ps1` on the `.SemanticModel` folder the converter wrote, with the same mode, parameters and credentials.
+
+1. Export the view in Snowflake and save the result as a `.yaml` file: `SELECT SYSTEM$READ_YAML_FROM_SEMANTIC_VIEW('<db>.<schema>.<view>');`
+2. Check it: `.\Deploy-SemanticViewYaml.ps1 -YamlPath .\sv_sales.yaml -WorkspaceName "Contoso-Sales [Dev]" -Mode dry-run`. This converts into `.\converted`, checks the model and writes `<View>.tmsl.json`, without signing in.
+3. Deploy: add `-TenantId`, `-ClientId`, `-ClientSecret` and the connection parameters, for example `-Parameters @{ SnowflakeServer = 'contoso.snowflakecomputing.com'; SnowflakeWarehouse = 'WH_BI' }`.
+
+The converter is not in this package. The script looks for it at `-ConverterPath`, then the `SEMANTIC_VIEW_CONVERTER` environment variable, then `SharedResource/ToolList/SemanticViewConverter/`, then the PATH. `-ConverterArguments` passes extra converter options, for example `@('--friendly-names', 'on')`.
 
 ## Azure DevOps pipeline setup
 

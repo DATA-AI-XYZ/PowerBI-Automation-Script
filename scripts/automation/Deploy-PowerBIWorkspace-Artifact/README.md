@@ -18,7 +18,7 @@ Every folder has its own README with the detail for that folder. This file is th
 3. **Some files the pipelines need are not included:**
    - `zz_DevOps-Config/` (`devops-environments.yml` and related config), the source of the Variables files
    - `zz_ProjectTemplate/` (`WorkspaceTemplate`, `DatasetTemplate`), used by the `New-*Structure` scripts
-   - `SharedResource/ToolList/` (pbi-tools and Tabular Editor binaries), used by the extraction scripts
+   - `SharedResource/ToolList/` (pbi-tools and Tabular Editor binaries), used by the extraction scripts, and the Semantic View Converter command line, used by `Deploy-SemanticViewYaml.ps1`
    - `SharedResource/PBI-Gateway/`, written by `Get-GatewayCatalog.ps1`
    - each workspace's `pipelines/azure-pipelines.yml` and `_Metadata/workspace-variables.yml`
    - semantic model folders, including their `_Metadata/report-variables.yml`
@@ -33,7 +33,7 @@ Deploy-PowerBIWorkspace-Artifact/
 │       └── _Metadata/            Workspace config and members per environment
 ├── SharedResource/               Code shared by every workspace
 │   ├── Modules/                  2 PowerShell modules: workspaces and semantic models
-│   ├── Scripts/                  23 PowerShell scripts
+│   ├── Scripts/                  25 PowerShell scripts
 │   └── PipelineTemplates/        Azure DevOps YAML templates
 │       └── Variables/            Pipeline variables per environment
 └── zz_FabricCapacity/            Capacity IDs and Azure resource names
@@ -61,6 +61,7 @@ Deploy-PowerBIWorkspace-Artifact/
    2. Dev, Test and Prod deploy in that order, each only after the previous stage succeeds. Sandbox runs alongside Dev when `DeploySandbox` is true.
    3. Each deploy stage runs `deploy-environment-job.yml`. That job installs modules, adds the agent's IP to the Key Vault firewall, reads secrets, resumes capacity, creates or updates the workspace with `WorkspaceManager`, removes the IP and pauses capacity.
 5. **Deploy a semantic model.** `semantic-model-deploy-pipeline.yml` has the same stages. Each stage runs `semantic-model-deploy-job.yml`. That job signs in to Power BI, resumes capacity, runs `Deploy-SemanticModel` from `SemanticModelManager`, then pauses capacity.
+   - That job publishes PBIX only. For a model saved as TMDL (a PBIP `.SemanticModel` folder), run `SharedResource/Scripts/Deploy-TmdlSemanticModel.ps1`. For a Snowflake semantic view, `Deploy-SemanticViewYaml.ps1` converts its YAML export into a model first, then deploys it. The pipeline calls neither yet.
 6. **Review model changes.** `pr-model-diff-template.yml` extracts the `.bim` from the PBIX on the pull request branch and on the target branch, compares them with `Compare-SemanticModels.ps1` and publishes the diff report.
 
 ## Prerequisites

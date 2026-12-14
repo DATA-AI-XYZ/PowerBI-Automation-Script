@@ -9,7 +9,7 @@ Back to the [package README](../README.md).
 | Folder | What it holds | README |
 |---|---|---|
 | `Modules/` | `WorkspaceManager` and `SemanticModelManager` PowerShell modules, which do the Power BI work | [Modules/README.md](Modules/README.md) |
-| `Scripts/` | 23 scripts: sign-in, scaffolding, model extraction, Azure DevOps setup, capacity, gateways | [Scripts/README.md](Scripts/README.md) |
+| `Scripts/` | 25 scripts: sign-in, scaffolding, model extraction, model deployment from TMDL or a Snowflake semantic view, Azure DevOps setup, capacity, gateways | [Scripts/README.md](Scripts/README.md) |
 | `PipelineTemplates/` | Azure DevOps YAML templates that run the modules and scripts | [PipelineTemplates/README.md](PipelineTemplates/README.md) |
 
 ## Not included

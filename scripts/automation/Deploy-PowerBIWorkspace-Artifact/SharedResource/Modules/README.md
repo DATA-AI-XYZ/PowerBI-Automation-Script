@@ -48,7 +48,7 @@ Entry point: `Deploy-SemanticModel -SemanticModelPath <model folder> -Environmen
 | `Start-DatasetRefresh` | Starts a refresh |
 | `Deploy-SemanticModel` | Runs the steps above in order |
 
-BIM deployment through the XMLA endpoint is not built yet. `Deploy-SemanticModel` stops with an error for `.bim` sources, so use PBIX.
+BIM deployment through the XMLA endpoint is not built yet. `Deploy-SemanticModel` stops with an error for `.bim` sources, so use PBIX. For a TMDL model, run `Scripts/Deploy-TmdlSemanticModel.ps1` instead.
 
 ### Semantic model config files
 
