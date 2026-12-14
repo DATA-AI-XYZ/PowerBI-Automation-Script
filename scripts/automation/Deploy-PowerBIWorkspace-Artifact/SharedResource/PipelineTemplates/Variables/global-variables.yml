@@ -1,0 +1,27 @@
+# Global Pipeline Variables
+# Cross-environment configuration values shared by all stages and pipelines
+#
+# Source: Values extracted from zz_DevOps-Config/devops-devops-resources.json
+#         and zz_DevOps-Config/devops-azure-resources.json
+# Usage: Include in pipeline or stage variables section:
+#   variables:
+#   - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+
+variables:
+  - name: DefaultVmImage
+    value: 'windows-latest'
+  - name: DefaultPoolName
+    value: 'Azure Pipelines'
+  - name: RepositoryBasePath
+    value: 'PowerBI-Deployment'
+  # Azure AD Tenant ID - REQUIRED CONFIGURATION
+  # Replace 'TENANT-ID-HERE' with your Azure AD Tenant ID before first deployment.
+  # How to find: Azure Portal > Azure Active Directory > Overview > Tenant ID
+  # For security: Consider storing in Key Vault instead of YAML for public repos
+  - name: TenantId
+    value: 'TENANT-ID-HERE'
+  # From devops-devops-resources.json - Pipeline artifact names
+  - name: WorkspaceArtifactName
+    value: 'Deploy-PowerBIWorkspace-Artifact'
+  - name: SemanticModelArtifactName
+    value: 'Deploy-SemanticModel-Artifact'

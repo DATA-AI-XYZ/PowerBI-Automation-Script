@@ -1,0 +1,23 @@
+# ============================================================================
+# AUTO-GENERATED - DO NOT EDIT DIRECTLY
+# Source: zz_DevOps-Config/devops-environments.yml
+# Script: SharedResource/Scripts/Sync-EnvironmentVariableTemplates.ps1
+# To modify values, edit devops-environments.yml and re-run the sync script.
+# ============================================================================
+#
+# Test Environment Variables
+# Test/UAT environment configuration
+#
+# Usage: Include in Test deploy stage variables section:
+#   variables:
+#   - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/test-variables.yml
+
+variables:
+  - name: EnvironmentName
+    value: 'PowerBI-Test'
+  - name: ServiceConnectionName
+    value: 'sc-contoso-pbi-test'
+  - name: KeyVaultName
+    value: 'kv-contoso-pbi'
+  - name: ResourceGroupName
+    value: 'rg-contoso-pbi-test'

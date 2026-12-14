@@ -1,0 +1,687 @@
+# Semantic Model Deployment Job Template
+# This template contains the deployment job logic for a single environment
+
+parameters:
+  - name: SemanticModelName
+    type: string
+  - name: SemanticModelFolderPath
+    type: string
+  - name: Environment
+    type: string
+  - name: EnvironmentName
+    type: string
+  - name: UseManagedIdentity
+    type: boolean
+    default: false
+
+jobs:
+  - deployment: Deploy${{ parameters.Environment }}
+    displayName: 'Deploy to ${{ parameters.Environment }}'
+    environment: '${{ parameters.EnvironmentName }}'
+    strategy:
+        runOnce:
+            deploy:
+                steps:
+                  - task: DownloadPipelineArtifact@2
+                    displayName: 'Download Artifact'
+                    inputs:
+                        artifactName: 'Deploy-SemanticModel-Artifact'
+                        targetPath: '$(Pipeline.Workspace)/Deploy-SemanticModel-Artifact'
+
+                  - task: PowerShell@2
+                    displayName: 'Install Required PowerShell Modules'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            # Module versions - Update these quarterly or when security patches are released
+                            $moduleVersions = @{
+                                'MicrosoftPowerBIMgmt' = '1.2.1111'  # Power BI management module
+                                'Az.Accounts'          = '2.15.0'    # Azure authentication
+                                'Az.KeyVault'          = '5.0.0'     # Key Vault operations
+                                'Az.PowerBIEmbedded'   = '1.2.0'     # For Power BI Embedded A SKU capacity pause/resume
+                                'Az.Fabric'            = '1.0.0'     # For Microsoft Fabric F SKU capacity pause/resume
+                            }
+
+                            Write-Host "Installing required PowerShell modules..." -ForegroundColor Cyan
+
+                            foreach ($module in $moduleVersions.GetEnumerator()) {
+                                Write-Host "Installing $($module.Key) version $($module.Value)..." -ForegroundColor Yellow
+                                
+                                # Check if module exists
+                                $moduleSearch = Find-Module -Name $module.Key -ErrorAction SilentlyContinue
+                                if (-not $moduleSearch) {
+                                    Write-Error "Module '$($module.Key)' not found in PowerShell Gallery."
+                                    throw "Module '$($module.Key)' not found in PowerShell Gallery."
+                                }
+                                
+                                # Install the module
+                                Install-Module -Name $module.Key -RequiredVersion $module.Value -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+                                
+                                # Verify installation
+                                $installed = Get-Module -ListAvailable -Name $module.Key | Where-Object { $_.Version -eq [version]$module.Value }
+                                if ($installed) {
+                                    Write-Host "✓ $($module.Key) $($module.Value) installed successfully" -ForegroundColor Green
+                                }
+                                else {
+                                    throw "Failed to install $($module.Key) version $($module.Value)"
+                                }
+                            }
+
+                            Write-Host "`nAll modules installed successfully" -ForegroundColor Green
+
+                  - task: PowerShell@2
+                    displayName: 'Install YAML Module'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            if (-not (Get-Module -ListAvailable -Name powershell-yaml)) {
+                                Install-Module powershell-yaml -Force -Scope CurrentUser -AllowClobber
+                            }
+                            Import-Module powershell-yaml
+                            Write-Host "powershell-yaml module ready" -ForegroundColor Green
+
+                  # Step disabled: Key Vault access via private endpoint or existing network rules; set condition to succeeded() to re-enable dynamic IP whitelist
+                  - task: AzurePowerShell@5
+                    condition: false()
+                    displayName: 'Add IP to KeyVault for ${{ parameters.Environment }}'
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        azurePowerShellVersion: latestVersion
+                        scriptType: inlineScript
+                        Inline: |
+                            $ErrorActionPreference = 'Stop'
+
+                            # Try Azure metadata service first (most reliable)
+                            $ipAddress = $null
+                            try {
+                                $metadataEndpoint = "http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01&format=text"
+                                $ipAddress = (Invoke-RestMethod -Uri $metadataEndpoint -Headers @{Metadata="true"} -TimeoutSec 5 -ErrorAction Stop).Trim()
+                                
+                                # Validate that we actually got an IP address (not empty string)
+                                if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+                                    Write-Warning "Azure metadata service returned empty IP address, trying fallback methods..."
+                                    throw "Empty IP address returned from metadata service"
+                                }
+                                
+                                Write-Host "Retrieved IP from Azure metadata service: $ipAddress" -ForegroundColor Green
+                            }
+                            catch {
+                                Write-Warning "Azure metadata service unavailable or returned empty value, trying fallback methods..."
+                                
+                                # Try Azure DevOps agent IP from environment variable
+                                $agentIp = $env:AGENT_IPADDRESS
+                                if ([string]::IsNullOrWhiteSpace($agentIp)) {
+                                    $agentIp = $env:SYSTEM_AGENT_IPADDRESS
+                                }
+                                
+                                if (-not [string]::IsNullOrWhiteSpace($agentIp)) {
+                                    $ipAddress = $agentIp
+                                    Write-Host "Retrieved IP from Agent environment variable: $ipAddress" -ForegroundColor Yellow
+                                }
+                                else {
+                                    Write-Warning "Agent IP address not available, using AzureCloud service tag"
+                                    $ipAddress = "AzureCloud"
+                                }
+                            }
+
+                            Write-Host "IP Address: $ipAddress" -ForegroundColor Yellow
+                            Write-Host "Key Vault Name: $(KeyVaultName)" -ForegroundColor Yellow
+
+                            # Final validation: check if we have a valid IP address
+                            $hasValidIp = $false
+                            if (-not [string]::IsNullOrWhiteSpace($ipAddress) -and $ipAddress -match '^(\d{1,3}\.){3}\d{1,3}$') {
+                                $hasValidIp = $true
+                            }
+
+                            if ($hasValidIp) {
+                                # We have a valid IP address, add it to Key Vault network rules
+                                Add-AzKeyVaultNetworkRule -ResourceGroupName "$(ResourceGroupName)" -VaultName "$(KeyVaultName)" -IpAddressRange "$ipAddress/32"
+                                Write-Host "Added IP address $ipAddress/32 to Key Vault" -ForegroundColor Green
+                                Write-Host "##vso[task.setvariable variable=ipAddress]$ipAddress"
+                            }
+                            else {
+                                # No valid IP address available (common for hosted agents with dynamic IPs)
+                                Write-Warning "No valid IP address available for Key Vault network rule."
+                                Write-Warning "This is expected for Azure DevOps hosted agents with dynamic IP addresses."
+                                Write-Warning "Ensure Key Vault network rules allow access from Azure services or configure appropriate firewall rules."
+                                Write-Warning "Skipping IP whitelisting step - Key Vault access will depend on existing network rules."
+                                
+                                # Set ipAddress to empty so cleanup task knows to skip removal
+                                $ipAddress = ""
+                                Write-Host "##vso[task.setvariable variable=ipAddress]$ipAddress"
+                            }
+
+                  - task: AzureKeyVault@1
+                    displayName: 'Get key vault secret(s) for ${{ parameters.Environment }}'
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        KeyVaultName: '$(KeyVaultName)'
+                        SecretsFilter: 'pbi-svc-user-password; pbi-subscription-id; pbi-svc-user-email'
+
+                  - task: AzurePowerShell@5
+                    displayName: 'Diagnose Key Vault Access Permissions'
+                    condition: always()
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        azurePowerShellVersion: latestVersion
+                        scriptType: inlineScript
+                        Inline: |
+                            $ErrorActionPreference = 'Continue'
+                            Write-Host "========================================" -ForegroundColor Cyan
+                            Write-Host "Key Vault Access Permission Diagnostic" -ForegroundColor Cyan
+                            Write-Host "========================================" -ForegroundColor Cyan
+
+                            try {
+                                $keyVaultName = "$(KeyVaultName)"
+                                $resourceGroupName = "$(ResourceGroupName)"
+
+                                Write-Host "Key Vault: $keyVaultName" -ForegroundColor Yellow
+                                Write-Host "Resource Group: $resourceGroupName" -ForegroundColor Yellow
+
+                                # Get all secrets from Key Vault
+                                Write-Host "`nRetrieving list of secrets from Key Vault..." -ForegroundColor Cyan
+                                $allSecrets = Get-AzKeyVaultSecret -VaultName $keyVaultName -ErrorAction SilentlyContinue
+
+                                if ($allSecrets) {
+                                    Write-Host "✓ Found $($allSecrets.Count) secret(s) in Key Vault:" -ForegroundColor Green
+                                    
+                                    $expectedSecrets = @(
+                                        'pbi-svc-user-password',
+                                        'pbi-subscription-id',
+                                        'pbi-svc-user-email'
+                                    )
+
+                                    foreach ($secret in $allSecrets | Sort-Object Name) {
+                                        $secretName = $secret.Name
+                                        $isExpected = $expectedSecrets -contains $secretName
+                                        $status = $secret.Enabled ? "Enabled" : "Disabled"
+                                        $marker = if ($isExpected) { "→" } else { " " }
+                                        
+                                        if ($isExpected) {
+                                            Write-Host "  $marker $secretName ($status)" -ForegroundColor $(if ($secret.Enabled) { "Green" } else { "Yellow" })
+                                        }
+                                        else {
+                                            Write-Host "  $marker $secretName ($status)" -ForegroundColor Gray
+                                        }
+                                    }
+
+                                    Write-Host "`nChecking access to expected secrets..." -ForegroundColor Cyan
+                                    foreach ($expectedSecretName in $expectedSecrets) {
+                                        try {
+                                            $secret = Get-AzKeyVaultSecret -VaultName $keyVaultName -Name $expectedSecretName -ErrorAction Stop
+                                            if ($secret.Enabled) {
+                                                Write-Host "  ✓ Can access: $expectedSecretName (Enabled)" -ForegroundColor Green
+                                            }
+                                            else {
+                                                Write-Host "  ⚠ Can access but DISABLED: $expectedSecretName" -ForegroundColor Yellow
+                                            }
+                                        }
+                                        catch {
+                                            Write-Host "  ✗ CANNOT access: $expectedSecretName" -ForegroundColor Red
+                                            Write-Host "    Error: $($_.Exception.Message)" -ForegroundColor Gray
+                                        }
+                                    }
+                                }
+                                else {
+                                    Write-Warning "Could not retrieve secrets from Key Vault. This might indicate:"
+                                    Write-Warning "  1. Service Principal lacks permissions"
+                                    Write-Warning "  2. Key Vault network rules are blocking access"
+                                    Write-Warning "  3. Key Vault does not exist or name is incorrect"
+                                }
+                            }
+                            catch {
+                                Write-Warning "Permission diagnostic failed: $_"
+                                Write-Warning "This is not critical - continuing with pipeline..."
+                            }
+
+                            Write-Host "`n========================================" -ForegroundColor Cyan
+
+                  - task: PowerShell@2
+                    displayName: 'Verify Key Vault Secrets Retrieved'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Continue'
+                            Write-Host "========================================" -ForegroundColor Cyan
+                            Write-Host "Key Vault Secret Retrieval Verification" -ForegroundColor Cyan
+                            Write-Host "========================================" -ForegroundColor Cyan
+
+                            # Expected secrets from Key Vault
+                            $expectedSecrets = @{
+                                'pbi-svc-user-password' = @(
+                                    'PBI-SVC-USER-PASSWORD',
+                                    'PBI_SVC_USER_PASSWORD',
+                                    'pbi-svc-user-password',
+                                    'pbi_svc_user_password'
+                                )
+                                'pbi-subscription-id' = @(
+                                    'PBI-SUBSCRIPTION-ID',
+                                    'PBI_SUBSCRIPTION_ID',
+                                    'pbi-subscription-id',
+                                    'pbi_subscription_id'
+                                )
+                                'pbi-svc-user-email' = @(
+                                    'PBI-SVC-USER-EMAIL',
+                                    'PBI_SVC_USER_EMAIL',
+                                    'pbi-svc-user-email',
+                                    'pbi_svc_user_email'
+                                )
+                            }
+
+                            # Get ALL environment variables
+                            $allEnvVars = Get-ChildItem Env:
+
+                            Write-Host "`n=== All Environment Variables from Key Vault ===" -ForegroundColor Yellow
+                            $keyVaultSecrets = $allEnvVars | Where-Object { 
+                                $_.Name -like '*PBI*' -or $_.Name -like '*pbi*' -or $_.Name -like '*SVC*' -or $_.Name -like '*svc*'
+                            } | Sort-Object Name
+
+                            if ($keyVaultSecrets) {
+                                Write-Host "Found $($keyVaultSecrets.Count) Key Vault-related environment variable(s):" -ForegroundColor Green
+                                foreach ($secret in $keyVaultSecrets) {
+                                    $valueLength = if ($secret.Value) { $secret.Value.Length } else { 0 }
+                                    $valuePreview = if ($secret.Value -and $valueLength -gt 0) { 
+                                        "$($secret.Value.Substring(0, [Math]::Min(10, $valueLength)))..." 
+                                    } else { 
+                                        "(empty)" 
+                                    }
+                                    Write-Host "  ✓ $($secret.Name) = $valuePreview (Length: $valueLength)" -ForegroundColor Cyan
+                                }
+                            }
+                            else {
+                                Write-Warning "No Key Vault-related environment variables found!"
+                            }
+
+                            Write-Host "`n=== Checking Expected Secrets ===" -ForegroundColor Yellow
+                            $allSecretsFound = $true
+                            foreach ($secretName in $expectedSecrets.Keys) {
+                                $found = $false
+                                $foundVarName = $null
+
+                                foreach ($possibleName in $expectedSecrets[$secretName]) {
+                                    $envVar = $allEnvVars | Where-Object { $_.Name -eq $possibleName } | Select-Object -First 1
+                                    if ($envVar -and -not [string]::IsNullOrWhiteSpace($envVar.Value)) {
+                                        $found = $true
+                                        $foundVarName = $envVar.Name
+                                        break
+                                    }
+                                }
+
+                                # Try pattern matching as fallback
+                                if (-not $found) {
+                                    $patternMatch = $allEnvVars | Where-Object { 
+                                        $_.Name -like "*$($secretName.Replace('-', '*'))*" -or
+                                        $_.Name -like "*$($secretName)*"
+                                    } | Select-Object -First 1
+                                    
+                                    if ($patternMatch -and -not [string]::IsNullOrWhiteSpace($patternMatch.Value)) {
+                                        $found = $true
+                                        $foundVarName = $patternMatch.Name
+                                    }
+                                }
+
+                                if ($found) {
+                                    Write-Host "  ✓ $secretName found as: $foundVarName" -ForegroundColor Green
+                                }
+                                else {
+                                    Write-Host "  ✗ $secretName NOT FOUND" -ForegroundColor Red
+                                    $allSecretsFound = $false
+                                    
+                                    Write-Host "    Checked for:" -ForegroundColor Gray
+                                    foreach ($possibleName in $expectedSecrets[$secretName]) {
+                                        Write-Host "      - $possibleName" -ForegroundColor Gray
+                                    }
+                                }
+                            }
+
+                            # Critical check: Password secret
+                            Write-Host "`n=== Critical Secret Check: Password ===" -ForegroundColor Yellow
+                            $passwordFound = $false
+                            $passwordVarNames = @(
+                                'PBI-SVC-USER-PASSWORD',
+                                'PBI_SVC_USER_PASSWORD',
+                                'pbi-svc-user-password',
+                                'pbi_svc_user_password'
+                            )
+
+                            foreach ($varName in $passwordVarNames) {
+                                $envVar = $allEnvVars | Where-Object { $_.Name -eq $varName } | Select-Object -First 1
+                                if ($envVar -and -not [string]::IsNullOrWhiteSpace($envVar.Value)) {
+                                    Write-Host "  ✓ Password secret found: $($envVar.Name)" -ForegroundColor Green
+                                    $passwordFound = $true
+                                    break
+                                }
+                            }
+
+                            # Try pattern matching
+                            if (-not $passwordFound) {
+                                $patternMatch = $allEnvVars | Where-Object { 
+                                    ($_.Name -like '*pbi*svc*user*password*' -or
+                                     $_.Name -like '*PBI*SVC*USER*PASSWORD*') -and
+                                    $_.Name -notlike '*email*' -and $_.Name -notlike '*EMAIL*' -and
+                                    $_.Name -notlike '*subscription*' -and $_.Name -notlike '*SUBSCRIPTION*'
+                                } | Select-Object -First 1
+                                
+                                if ($patternMatch -and -not [string]::IsNullOrWhiteSpace($patternMatch.Value)) {
+                                    Write-Host "  ✓ Password secret found via pattern: $($patternMatch.Name)" -ForegroundColor Green
+                                    $passwordFound = $true
+                                }
+                            }
+
+                            if (-not $passwordFound) {
+                                Write-Host "  ✗ CRITICAL: Password secret NOT FOUND!" -ForegroundColor Red
+                                Write-Host ""
+                                Write-Host "Troubleshooting Steps:" -ForegroundColor Yellow
+                                Write-Host "  1. Verify secret 'pbi-svc-user-password' exists in Key Vault: $(KeyVaultName)" -ForegroundColor Yellow
+                                Write-Host "  2. Check Service Principal has 'Get' permission on this secret" -ForegroundColor Yellow
+                                Write-Host "  3. Verify Key Vault network rules allow access from Azure DevOps" -ForegroundColor Yellow
+                                Write-Host "  4. Check AzureKeyVault@1 task logs for permission errors" -ForegroundColor Yellow
+                                Write-Host ""
+                                Write-Host "All environment variables matching '*pbi*' or '*password*':" -ForegroundColor Yellow
+                                $allEnvVars | Where-Object { 
+                                    $_.Name -like '*pbi*' -or $_.Name -like '*password*' -or $_.Name -like '*secret*' -or $_.Name -like '*PBI*'
+                                } | Sort-Object Name | ForEach-Object { 
+                                    Write-Host "    - $($_.Name)" -ForegroundColor Gray 
+                                }
+                                throw "Critical secret 'pbi-svc-user-password' was not retrieved from Key Vault. See troubleshooting steps above."
+                            }
+
+                            Write-Host "`n========================================" -ForegroundColor Cyan
+                            Write-Host "✓ All critical secrets verified" -ForegroundColor Green
+                            Write-Host "========================================" -ForegroundColor Cyan
+
+                  - task: PowerShell@2
+                    displayName: 'Authenticate to Power BI'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+                            Write-Host "Authenticating to Power BI..." -ForegroundColor Cyan
+
+                            # Import Power BI Management module (required for Connect-PowerBIWithServicePrincipal script)
+                            Write-Host "Importing MicrosoftPowerBIMgmt module..." -ForegroundColor Cyan
+                            if (-not (Get-Module -ListAvailable -Name MicrosoftPowerBIMgmt)) {
+                                Write-Host "Installing MicrosoftPowerBIMgmt module..." -ForegroundColor Yellow
+                                Install-Module -Name MicrosoftPowerBIMgmt -Scope CurrentUser -Force -AllowClobber
+                            }
+                            Import-Module MicrosoftPowerBIMgmt -Force
+                            Write-Host "✓ MicrosoftPowerBIMgmt module ready" -ForegroundColor Green
+
+                            # Get service principal credentials from environment variables
+                            $tenantId = "$(TenantId)"
+                            $clientId = "$(ServicePrincipalClientId)"
+
+                            # Try to get secret from environment variables (Key Vault secrets use hyphenated uppercase format)
+                            # PowerShell doesn't support hyphens in $env: syntax, so use Get-ChildItem
+                            $clientSecret = $null
+
+                            # Try hyphenated format (Key Vault format)
+                            $secretVar = Get-ChildItem Env: | Where-Object { $_.Name -eq 'PBI-SVC-USER-PASSWORD' } | Select-Object -First 1
+                            if ($secretVar) {
+                                $clientSecret = $secretVar.Value
+                            }
+
+                            # Try underscore format
+                            if (-not $clientSecret) {
+                                $clientSecret = $env:PBI_SVC_USER_PASSWORD
+                            }
+
+                            # Try variable group format
+                            if (-not $clientSecret) {
+                                $clientSecret = $env:ServicePrincipalSecret
+                            }
+
+                            # Try pattern matching as fallback
+                            if (-not $clientSecret) {
+                                $secretVar = Get-ChildItem Env: | Where-Object { 
+                                    $_.Name -like '*pbi*svc*user*password*' -and 
+                                    $_.Name -notlike '*email*' -and $_.Name -notlike '*EMAIL*' -and
+                                    $_.Name -notlike '*subscription*' -and $_.Name -notlike '*SUBSCRIPTION*'
+                                } | Select-Object -First 1
+                                if ($secretVar) {
+                                    $clientSecret = $secretVar.Value
+                                }
+                            }
+
+                            if (-not $clientSecret) {
+                                Write-Host "`n=== Secret Retrieval Debug Information ===" -ForegroundColor Yellow
+                                Write-Host "Attempted to retrieve secret from:" -ForegroundColor Yellow
+                                Write-Host "  1. Environment variable: PBI-SVC-USER-PASSWORD" -ForegroundColor Gray
+                                Write-Host "  2. Environment variable: PBI_SVC_USER_PASSWORD" -ForegroundColor Gray
+                                Write-Host "  3. Environment variable: ServicePrincipalSecret" -ForegroundColor Gray
+                                Write-Host "  4. Pattern matching: *pbi*svc*user*password*" -ForegroundColor Gray
+                                Write-Host ""
+                                Write-Host "Available environment variables matching 'pbi' or 'svc':" -ForegroundColor Yellow
+                                Get-ChildItem Env: | Where-Object { 
+                                    $_.Name -like '*pbi*' -or $_.Name -like '*svc*' -or $_.Name -like '*secret*' 
+                                } | ForEach-Object { 
+                                    Write-Host "  - $($_.Name)" -ForegroundColor Gray 
+                                }
+                                Write-Host "=========================================" -ForegroundColor Yellow
+                                throw "Service Principal secret not found. Ensure Key Vault secret 'pbi-svc-user-password' is retrieved via AzureKeyVault@1 task before this step."
+                            }
+
+                            if (-not $tenantId -or -not $clientId) {
+                                throw "TenantId or ServicePrincipalClientId not found in variable group."
+                            }
+
+                            # Use shared authentication script
+                            $artifactPath = "$(Pipeline.Workspace)/Deploy-SemanticModel-Artifact"
+                            $authScriptPath = Join-Path $artifactPath "SharedResource/Scripts/Connect-PowerBIWithServicePrincipal.ps1"
+
+                            if (-not (Test-Path $authScriptPath)) {
+                                throw "Authentication script not found at: $authScriptPath. Ensure SharedResource/Scripts/Connect-PowerBIWithServicePrincipal.ps1 is included in artifacts."
+                            }
+
+                            Write-Host "Using shared authentication script: $authScriptPath" -ForegroundColor Cyan
+                            $secureSecret = ConvertTo-SecureString -String $clientSecret -AsPlainText -Force
+
+                            & $authScriptPath -TenantId $tenantId -ClientId $clientId -ClientSecret $secureSecret
+
+                            if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) {
+                                throw "Failed to authenticate to Power BI Service. Authentication script exited with code: $LASTEXITCODE"
+                            }
+
+                            Write-Host "✓ Connected to Power BI" -ForegroundColor Green
+
+                  - task: PowerShell@2
+                    displayName: 'Resume Capacity for ${{ parameters.Environment }}'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            $artifactPath = "$(Pipeline.Workspace)/Deploy-SemanticModel-Artifact"
+                            $scriptPath = "$artifactPath/SharedResource/Scripts/Set-FabricCapacityState.ps1"
+
+                            if (-not (Test-Path $scriptPath)) {
+                                Write-Warning "Set-FabricCapacityState.ps1 not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            $capacityConfigPath = "$artifactPath/zz_FabricCapacity/capacity-config.yml"
+                            if (-not (Test-Path $capacityConfigPath)) {
+                                Write-Warning "capacity-config.yml not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            # Get workspace config from semantic model's parent folder
+                            $semanticModelPath = "$artifactPath/${{ parameters.SemanticModelFolderPath }}"
+                            $workspacePath = Split-Path $semanticModelPath -Parent
+                            $workspaceConfigPath = Join-Path $workspacePath "_Metadata/workspace-config"
+
+                            # Resolve workspace-config path (.yml preferred, .json fallback)
+                            if (Test-Path "$workspaceConfigPath.yml") {
+                                $workspaceConfigPath = "$workspaceConfigPath.yml"
+                            } elseif (Test-Path "$workspaceConfigPath.json") {
+                                $workspaceConfigPath = "$workspaceConfigPath.json"
+                            } else {
+                                Write-Warning "workspace-config (.yml or .json) not found at $workspaceConfigPath. Skipping capacity management."
+                                exit 0
+                            }
+
+                            # Get credentials from environment variables (SECURE: no inline interpolation)
+                            if ([string]::IsNullOrWhiteSpace($env:SP_CLIENT_SECRET)) {
+                                throw "SP_CLIENT_SECRET environment variable not set. Ensure Key Vault variable group is linked."
+                            }
+
+                            $secureSecret = ConvertTo-SecureString -String $env:SP_CLIENT_SECRET -AsPlainText -Force
+
+                            & $scriptPath `
+                                -Environment '${{ parameters.Environment }}' `
+                                -WorkspaceConfigPath $workspaceConfigPath `
+                                -CapacityConfigPath $capacityConfigPath `
+                                -Action 'Resume' `
+                                -TenantId $env:TENANT_ID `
+                                -ClientId $env:SP_CLIENT_ID `
+                                -ClientSecret $secureSecret
+                        failOnStderr: true
+                    env:
+                        TENANT_ID: $(TenantId)
+                        SP_CLIENT_ID: $(ServicePrincipalClientId)
+                        SP_CLIENT_SECRET: $(pbi-svc-user-password)
+
+                  - task: PowerShell@2
+                    displayName: 'Deploy Semantic Model to ${{ parameters.Environment }}'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            Write-Host "========================================" -ForegroundColor Cyan
+                            Write-Host "Deploying ${{ parameters.SemanticModelName }} to ${{ parameters.Environment }}" -ForegroundColor Cyan
+                            Write-Host "========================================" -ForegroundColor Cyan
+
+                            # Import the SemanticModelManager module
+                            $modulePath = "$(Pipeline.Workspace)/Deploy-SemanticModel-Artifact/SharedResource/Modules/SemanticModelManager.psm1"
+
+                            if (-not (Test-Path $modulePath)) {
+                                throw "SemanticModelManager module not found: $modulePath"
+                            }
+
+                            Import-Module $modulePath -Force
+                            Write-Host "✓ Imported SemanticModelManager module" -ForegroundColor Green
+
+                            # Get semantic model path
+                            $semanticModelPath = "$(Pipeline.Workspace)/Deploy-SemanticModel-Artifact/${{ parameters.SemanticModelFolderPath }}"
+
+                            if (-not (Test-Path $semanticModelPath)) {
+                                throw "Semantic model path not found: $semanticModelPath"
+                            }
+
+                            # Deploy semantic model
+                            $result = Deploy-SemanticModel `
+                                -SemanticModelPath $semanticModelPath `
+                                -Environment '${{ parameters.Environment }}' `
+                                -Verbose
+
+                            Write-Host ""
+                            Write-Host "Deployment Result:" -ForegroundColor Cyan
+                            Write-Host "  Semantic Model: $($result.SemanticModelName)" -ForegroundColor Green
+                            Write-Host "  Workspace: $($result.WorkspaceName)" -ForegroundColor Green
+                            Write-Host "  Dataset ID: $($result.DatasetId)" -ForegroundColor Green
+                            Write-Host "  Environment: $($result.Environment)" -ForegroundColor Green
+
+                  - task: PowerShell@2
+                    displayName: 'Pause Capacity for ${{ parameters.Environment }}'
+                    condition: always()
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            $artifactPath = "$(Pipeline.Workspace)/Deploy-SemanticModel-Artifact"
+                            $scriptPath = "$artifactPath/SharedResource/Scripts/Set-FabricCapacityState.ps1"
+
+                            if (-not (Test-Path $scriptPath)) {
+                                Write-Warning "Set-FabricCapacityState.ps1 not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            $capacityConfigPath = "$artifactPath/zz_FabricCapacity/capacity-config.yml"
+                            if (-not (Test-Path $capacityConfigPath)) {
+                                Write-Warning "capacity-config.yml not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            # Get workspace config from semantic model's parent folder
+                            $semanticModelPath = "$artifactPath/${{ parameters.SemanticModelFolderPath }}"
+                            $workspacePath = Split-Path $semanticModelPath -Parent
+                            $workspaceConfigPath = Join-Path $workspacePath "_Metadata/workspace-config"
+
+                            # Resolve workspace-config path (.yml preferred, .json fallback)
+                            if (Test-Path "$workspaceConfigPath.yml") {
+                                $workspaceConfigPath = "$workspaceConfigPath.yml"
+                            } elseif (Test-Path "$workspaceConfigPath.json") {
+                                $workspaceConfigPath = "$workspaceConfigPath.json"
+                            } else {
+                                Write-Warning "workspace-config (.yml or .json) not found at $workspaceConfigPath. Skipping capacity management."
+                                exit 0
+                            }
+
+                            # Get credentials from environment variables (SECURE: no inline interpolation)
+                            if ([string]::IsNullOrWhiteSpace($env:SP_CLIENT_SECRET)) {
+                                throw "SP_CLIENT_SECRET environment variable not set. Ensure Key Vault variable group is linked."
+                            }
+
+                            $secureSecret = ConvertTo-SecureString -String $env:SP_CLIENT_SECRET -AsPlainText -Force
+
+                            & $scriptPath `
+                                -Environment '${{ parameters.Environment }}' `
+                                -WorkspaceConfigPath $workspaceConfigPath `
+                                -CapacityConfigPath $capacityConfigPath `
+                                -Action 'Pause' `
+                                -TenantId $env:TENANT_ID `
+                                -ClientId $env:SP_CLIENT_ID `
+                                -ClientSecret $secureSecret
+                        failOnStderr: true
+                    env:
+                        TENANT_ID: $(TenantId)
+                        SP_CLIENT_ID: $(ServicePrincipalClientId)
+                        SP_CLIENT_SECRET: $(pbi-svc-user-password)
+
+                  - task: AzurePowerShell@5
+                    displayName: 'Remove IP from KeyVault for ${{ parameters.Environment }}'
+                    condition: always()
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        azurePowerShellVersion: latestVersion
+                        scriptType: inlineScript
+                        Inline: |
+                            $ErrorActionPreference = 'Stop'
+
+                            # Retrieve IP address from pipeline variable (set in previous task)
+                            $ipAddress = $env:ipAddress
+
+                            # Fallback: try Azure DevOps variable syntax if environment variable not set
+                            if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+                                $ipAddress = "$(ipAddress)"
+                            }
+
+                            if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+                                Write-Warning "IP address variable not found, skipping cleanup"
+                                Write-Warning "This is expected if the 'Add IP to KeyVault' task did not run or failed"
+                                exit 0
+                            }
+
+                            Write-Host "Removing IP address: $ipAddress" -ForegroundColor Yellow
+                            Write-Host "Key Vault Name: $(KeyVaultName)" -ForegroundColor Yellow
+
+                            try {
+                                if ($ipAddress -eq "AzureCloud") {
+                                    # Remove service tag
+                                    Remove-AzKeyVaultNetworkRule -ResourceGroupName "$(ResourceGroupName)" -VaultName "$(KeyVaultName)" -IpAddressRange "AzureCloud"
+                                    Write-Host "Removed AzureCloud service tag from Key Vault" -ForegroundColor Green
+                                }
+                                else {
+                                    # Remove specific IP
+                                    Remove-AzKeyVaultNetworkRule -ResourceGroupName "$(ResourceGroupName)" -VaultName "$(KeyVaultName)" -IpAddressRange "$ipAddress/32"
+                                    Write-Host "Removed IP address $ipAddress/32 from Key Vault" -ForegroundColor Green
+                                }
+                            }
+                            catch {
+                                Write-Warning "Failed to remove IP from Key Vault: $_"
+                                Write-Warning "This is not critical - IP will expire or can be removed manually"
+                            }

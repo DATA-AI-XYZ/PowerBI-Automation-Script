@@ -1,0 +1,133 @@
+# PR Model Diff Validation Pipeline Template
+# Extracts .bim from PBIX files and compares against target branch for PR review
+#
+# Usage: Include this template in PR validation pipelines to enable semantic model diff
+
+parameters:
+- name: SemanticModelFolderPath
+  displayName: 'Semantic Model Folder Path'
+  type: string
+  default: ''
+- name: TargetBranch
+  displayName: 'Target Branch for Comparison'
+  type: string
+  default: 'main'
+
+trigger: none
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - '**/*.pbix'
+      - '**/ModelSrc/**'
+
+stages:
+- stage: ModelDiff
+  displayName: 'Semantic Model Diff Validation'
+  pool:
+    vmImage: 'windows-latest'
+  jobs:
+  - job: ExtractAndCompare
+    displayName: 'Extract and Compare Models'
+    steps:
+    - checkout: self
+      fetchDepth: 0
+      lfs: true
+      persistCredentials: true
+
+    - task: PowerShell@2
+      displayName: 'Extract BIM from PR Branch'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          
+          $sourcesDir = "$(Build.SourcesDirectory)"
+          $checkoutPath = if (Test-Path (Join-Path $sourcesDir "s/PowerBI-Deployment")) { 
+              Join-Path $sourcesDir "s" 
+          } else { 
+              $sourcesDir 
+          }
+          
+          $semanticModelPath = Join-Path $checkoutPath "${{ parameters.SemanticModelFolderPath }}"
+          $sourcePath = Join-Path $semanticModelPath "Source"
+          $prBimPath = "$(Build.ArtifactStagingDirectory)/pr-model.bim"
+          
+          # Run extraction script with BIM output
+          $scriptPath = Join-Path $checkoutPath "PowerBI-Deployment/SharedResource/Scripts/Extract-PbixWithPbiTools.ps1"
+          & $scriptPath -SourcePath $sourcePath -ModelSrcPath "$(Build.ArtifactStagingDirectory)/ModelSrc" -OutputBimFile $prBimPath
+          
+          Write-Host "##vso[task.setvariable variable=PrBimPath]$prBimPath"
+
+    - task: PowerShell@2
+      displayName: 'Get Target Branch BIM'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          
+          $targetBranch = "${{ parameters.TargetBranch }}"
+          $targetBimPath = "$(Build.ArtifactStagingDirectory)/target-model.bim"
+          
+          # Fetch target branch
+          git fetch origin $targetBranch
+          
+          # Get ModelSrc from target branch
+          $modelSrcRelative = "${{ parameters.SemanticModelFolderPath }}/ModelSrc"
+          
+          # Try to get model.bim from target branch
+          $bimContent = git show "origin/${targetBranch}:${modelSrcRelative}/model.bim" 2>$null
+          
+          if ($bimContent) {
+              $bimContent | Out-File -FilePath $targetBimPath -Encoding UTF8
+              Write-Host "Target branch BIM retrieved" -ForegroundColor Green
+              Write-Host "##vso[task.setvariable variable=TargetBimPath]$targetBimPath"
+              Write-Host "##vso[task.setvariable variable=HasTargetBim]true"
+          } else {
+              Write-Host "No existing model.bim in target branch - this is a new model" -ForegroundColor Yellow
+              Write-Host "##vso[task.setvariable variable=HasTargetBim]false"
+          }
+
+    - task: PowerShell@2
+      displayName: 'Compare Semantic Models'
+      condition: eq(variables['HasTargetBim'], 'true')
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          
+          $sourcesDir = "$(Build.SourcesDirectory)"
+          $checkoutPath = if (Test-Path (Join-Path $sourcesDir "s/PowerBI-Deployment")) { 
+              Join-Path $sourcesDir "s" 
+          } else { 
+              $sourcesDir 
+          }
+          
+          $scriptPath = Join-Path $checkoutPath "PowerBI-Deployment/SharedResource/Scripts/Compare-SemanticModels.ps1"
+          $reportPath = "$(Build.ArtifactStagingDirectory)/model-diff-report.md"
+          
+          & $scriptPath `
+              -SourceBimPath "$(PrBimPath)" `
+              -TargetBimPath "$(TargetBimPath)" `
+              -OutputReportPath $reportPath
+          
+          # Output report to console
+          if (Test-Path $reportPath) {
+              Write-Host ""
+              Write-Host "========== MODEL DIFF REPORT ==========" -ForegroundColor Cyan
+              Get-Content $reportPath | Write-Host
+              Write-Host "=======================================" -ForegroundColor Cyan
+          }
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Diff Report'
+      condition: always()
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)'
+        artifactName: 'ModelDiffArtifact'
+        publishLocation: 'pipeline'
+

@@ -1,0 +1,359 @@
+# Semantic Model Deployment Pipeline Template
+# This template provides a reusable pipeline structure for deploying any Power BI semantic model
+# All semantic model-specific pipelines should use this template for centralized management
+#
+# Parameters:
+#   WorkspaceName: Name of the parent workspace (e.g., "Contoso-Marketing")
+#   SemanticModelName: Name of the semantic model (e.g., "SalesAnalytics")
+#   SemanticModelFolderPath: Path to semantic model folder (e.g., "PowerBI-Deployment/Contoso-Marketing/SalesAnalytics")
+#   UseManagedIdentity: Use Managed Identity authentication (default: false)
+#   SkipCapacityAssignment: Skip Premium capacity assignment (default: false)
+#   DeploySandbox: Deploy to Sandbox environment (default: false)
+
+parameters:
+- name: WorkspaceName
+  displayName: 'Workspace Name'
+  type: string
+  default: ''
+- name: SemanticModelName
+  displayName: 'Semantic Model Name'
+  type: string
+  default: ''
+- name: SemanticModelFolderPath
+  displayName: 'Semantic Model Folder Path'
+  type: string
+  default: ''
+- name: UseManagedIdentity
+  displayName: 'Use Managed Identity'
+  type: boolean
+  default: false
+- name: SkipCapacityAssignment
+  displayName: 'Skip Capacity Assignment'
+  type: boolean
+  default: false
+- name: DeploySandbox
+  displayName: 'Deploy Sandbox Environment'
+  type: boolean
+  default: false
+
+stages:
+# ========================================
+# STAGE 1: BUILD ARTIFACT
+# ========================================
+- stage: Build
+  displayName: 'Build ${{ parameters.SemanticModelName }} Semantic Model Artifact'
+  pool:
+    vmImage: '$(DefaultVmImage)'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  jobs:
+  - job: BuildArtifact
+    displayName: 'Build and Publish Artifact'
+
+    steps:
+    - checkout: self
+      path: 's'
+      lfs: true
+      persistCredentials: true
+
+    - task: PowerShell@2
+      displayName: 'Validate Semantic Model Configuration'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "========================================" -ForegroundColor Cyan
+          Write-Host "Validating ${{ parameters.SemanticModelName }} Semantic Model Configuration" -ForegroundColor Cyan
+          Write-Host "========================================" -ForegroundColor Cyan
+
+          $sourcesDir = "$(Build.SourcesDirectory)"
+          
+          # Determine checkout path
+          $checkoutPathOption1 = Join-Path $sourcesDir "s"
+          $checkoutPathOption2 = $sourcesDir
+
+          $checkoutPath = $null
+          if (Test-Path (Join-Path $checkoutPathOption1 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption1
+          }
+          elseif (Test-Path (Join-Path $checkoutPathOption2 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption2
+          }
+          else {
+              Write-Error "Could not find PowerBI-Deployment folder"
+              exit 1
+          }
+
+          $semanticModelPath = Join-Path $checkoutPath "${{ parameters.SemanticModelFolderPath }}"
+          $metadataPath = Join-Path $semanticModelPath "_Metadata"
+
+          # Source files (PBIX/BIM) live directly in the semantic model folder
+          $sourcePath = $semanticModelPath
+
+          # Resolve semantic-model-config path (.yml preferred, .json fallback)
+          $configPathYml = Join-Path $metadataPath "semantic-model-config.yml"
+          $configPathJson = Join-Path $metadataPath "semantic-model-config.json"
+          $configPath = if (Test-Path $configPathYml) { $configPathYml } elseif (Test-Path $configPathJson) { $configPathJson } else { $configPathYml }
+
+          Write-Host "Semantic Model Path: $semanticModelPath" -ForegroundColor Yellow
+          Write-Host "Metadata Path: $metadataPath" -ForegroundColor Yellow
+          Write-Host "Source Path: $sourcePath" -ForegroundColor Yellow
+          Write-Host "Config file path: $configPath" -ForegroundColor Yellow
+
+          # Validate paths exist
+          if (-not (Test-Path $semanticModelPath)) {
+              Write-Error "Semantic model folder not found: $semanticModelPath"
+              exit 1
+          }
+
+          if (-not (Test-Path $metadataPath)) {
+              Write-Error "Metadata folder not found: $metadataPath"
+              exit 1
+          }
+
+          if (-not (Test-Path $configPath)) {
+              Write-Error "Configuration file not found: $configPath"
+              Write-Host "Please verify that 'semantic-model-config.yml' (or .json) exists in the _Metadata folder" -ForegroundColor Red
+              exit 1
+          }
+
+          # Validate configuration (YAML or JSON)
+          try {
+              $configContent = Get-Content $configPath -Raw -ErrorAction Stop
+              if ($configPath.EndsWith('.yml') -or $configPath.EndsWith('.yaml')) {
+                  if (-not (Get-Module -ListAvailable -Name powershell-yaml)) {
+                      Install-Module powershell-yaml -Force -Scope CurrentUser -AllowClobber
+                  }
+                  Import-Module powershell-yaml -ErrorAction SilentlyContinue
+                  $yaml = ConvertFrom-Yaml $configContent
+                  $config = $yaml | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+                  Write-Host "✓ Valid semantic-model-config.yml" -ForegroundColor Green
+              } else {
+                  $config = $configContent | ConvertFrom-Json -ErrorAction Stop
+                  Write-Host "✓ Valid semantic-model-config.json" -ForegroundColor Green
+              }
+          }
+          catch {
+              Write-Error "Failed to parse semantic model configuration: $_"
+              exit 1
+          }
+
+          # Check for source file
+          $pbixFiles = Get-ChildItem -Path $sourcePath -Filter "*.pbix" -ErrorAction SilentlyContinue
+          $bimFiles = Get-ChildItem -Path $sourcePath -Filter "*.bim" -ErrorAction SilentlyContinue
+
+          if ($pbixFiles -or $bimFiles) {
+              Write-Host "✓ Source file found" -ForegroundColor Green
+              if ($pbixFiles) { Write-Host "  - PBIX: $($pbixFiles.Name)" -ForegroundColor Cyan }
+              if ($bimFiles) { Write-Host "  - BIM: $($bimFiles.Name)" -ForegroundColor Cyan }
+          }
+          else {
+              Write-Warning "⚠ No source file (.pbix or .bim) found in: $sourcePath"
+          }
+
+          Write-Host ""
+          Write-Host "Validation completed." -ForegroundColor Green
+
+    - task: PowerShell@2
+      displayName: 'Copy Semantic Model Files'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $sourcesDir = "$(Build.SourcesDirectory)"
+
+          # Determine checkout path
+          $checkoutPathOption1 = Join-Path $sourcesDir "s"
+          $checkoutPathOption2 = $sourcesDir
+
+          $checkoutPath = $null
+          if (Test-Path (Join-Path $checkoutPathOption1 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption1
+          }
+          elseif (Test-Path (Join-Path $checkoutPathOption2 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption2
+          }
+          else {
+              throw "Could not find PowerBI-Deployment folder"
+          }
+
+          $sourceSemanticModelPath = Join-Path $checkoutPath "${{ parameters.SemanticModelFolderPath }}"
+          $targetPath = "$(Build.ArtifactStagingDirectory)/Deploy-SemanticModel-Artifact/${{ parameters.SemanticModelFolderPath }}"
+
+          Write-Host "Source: $sourceSemanticModelPath" -ForegroundColor Yellow
+          Write-Host "Target: $targetPath" -ForegroundColor Yellow
+
+          # Create target directory
+          New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
+
+          # Copy entire semantic model folder
+          Copy-Item -Path "$sourceSemanticModelPath\*" -Destination $targetPath -Recurse -Force
+          Write-Host "✓ Copied semantic model files" -ForegroundColor Green
+
+          # Copy parent workspace _Metadata for capacity management
+          $workspacePath = Split-Path $sourceSemanticModelPath -Parent
+          $workspaceMetadataSource = Join-Path $workspacePath "_Metadata"
+          $workspaceMetadataTarget = "$(Build.ArtifactStagingDirectory)/Deploy-SemanticModel-Artifact/$(Split-Path '${{ parameters.SemanticModelFolderPath }}' -Parent)/_Metadata"
+
+          if (Test-Path $workspaceMetadataSource) {
+              Write-Host "Copying workspace _Metadata for capacity management..." -ForegroundColor Yellow
+              New-Item -ItemType Directory -Path $workspaceMetadataTarget -Force | Out-Null
+              Copy-Item -Path "$workspaceMetadataSource\*" -Destination $workspaceMetadataTarget -Recurse -Force
+              Write-Host "✓ Copied workspace _Metadata" -ForegroundColor Green
+          }
+          else {
+              Write-Warning "Workspace _Metadata not found at: $workspaceMetadataSource"
+          }
+
+    - task: PowerShell@2
+      displayName: 'Copy SharedResource Modules'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $sourcesDir = "$(Build.SourcesDirectory)"
+
+          # Determine checkout path
+          $checkoutPathOption1 = Join-Path $sourcesDir "s"
+          $checkoutPathOption2 = $sourcesDir
+
+          $checkoutPath = $null
+          if (Test-Path (Join-Path $checkoutPathOption1 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption1
+          }
+          elseif (Test-Path (Join-Path $checkoutPathOption2 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption2
+          }
+          else {
+              throw "Could not find PowerBI-Deployment folder"
+          }
+
+          # Copy SharedResource Modules
+          $modulesSource = Join-Path $checkoutPath "PowerBI-Deployment/SharedResource/Modules"
+          $modulesTarget = "$(Build.ArtifactStagingDirectory)/Deploy-SemanticModel-Artifact/SharedResource/Modules"
+
+          if (Test-Path $modulesSource) {
+              New-Item -ItemType Directory -Path $modulesTarget -Force | Out-Null
+              Copy-Item -Path "$modulesSource\*" -Destination $modulesTarget -Recurse -Force
+              Write-Host "✓ Copied SharedResource Modules" -ForegroundColor Green
+          }
+
+          # Copy SharedResource Scripts
+          $scriptsSource = Join-Path $checkoutPath "PowerBI-Deployment/SharedResource/Scripts"
+          $scriptsTarget = "$(Build.ArtifactStagingDirectory)/Deploy-SemanticModel-Artifact/SharedResource/Scripts"
+
+          if (Test-Path $scriptsSource) {
+              New-Item -ItemType Directory -Path $scriptsTarget -Force | Out-Null
+              Copy-Item -Path "$scriptsSource\*" -Destination $scriptsTarget -Recurse -Force
+              Write-Host "✓ Copied SharedResource Scripts" -ForegroundColor Green
+          }
+
+          # Copy zz_FabricCapacity config
+          $capacitySource = Join-Path $checkoutPath "PowerBI-Deployment/zz_FabricCapacity"
+          $capacityTarget = "$(Build.ArtifactStagingDirectory)/Deploy-SemanticModel-Artifact/zz_FabricCapacity"
+
+          if (Test-Path $capacitySource) {
+              Write-Host "Copying zz_FabricCapacity..." -ForegroundColor Yellow
+              New-Item -ItemType Directory -Path $capacityTarget -Force | Out-Null
+              Copy-Item -Path "$capacitySource\*" -Destination $capacityTarget -Recurse -Force
+              Write-Host "✓ Copied zz_FabricCapacity" -ForegroundColor Green
+          }
+          else {
+              Write-Warning "zz_FabricCapacity folder not found at: $capacitySource"
+          }
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Deploy-SemanticModel-Artifact'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/Deploy-SemanticModel-Artifact'
+        artifactName: 'Deploy-SemanticModel-Artifact'
+        publishLocation: 'pipeline'
+
+# ========================================
+# STAGE 2: DEPLOY TO SANDBOX (Optional)
+# ========================================
+- stage: DeploySandbox
+  displayName: 'Deploy ${{ parameters.SemanticModelName }} to Sandbox'
+  dependsOn: Build
+  condition: and(succeeded(), eq('${{ parameters.DeploySandbox }}', 'true'))
+  pool:
+    vmImage: '$(DefaultVmImage)'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/sandbox-variables.yml
+  - template: /PowerBI-Deployment/${{ parameters.SemanticModelFolderPath }}/_Metadata/report-variables.yml
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/semantic-model-deploy-job.yml
+    parameters:
+      SemanticModelName: '${{ parameters.SemanticModelName }}'
+      SemanticModelFolderPath: '${{ parameters.SemanticModelFolderPath }}'
+      Environment: 'Sandbox'
+      EnvironmentName: '$(EnvironmentName)' # From sandbox-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+
+# ========================================
+# STAGE 3: DEPLOY TO DEV
+# ========================================
+- stage: DeployDev
+  displayName: 'Deploy ${{ parameters.SemanticModelName }} to Dev'
+  dependsOn: Build
+  condition: succeeded()
+  pool:
+    vmImage: '$(DefaultVmImage)'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/dev-variables.yml
+  - template: /PowerBI-Deployment/${{ parameters.SemanticModelFolderPath }}/_Metadata/report-variables.yml
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/semantic-model-deploy-job.yml
+    parameters:
+      SemanticModelName: '${{ parameters.SemanticModelName }}'
+      SemanticModelFolderPath: '${{ parameters.SemanticModelFolderPath }}'
+      Environment: 'Dev'
+      EnvironmentName: '$(EnvironmentName)' # From dev-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+
+# ========================================
+# STAGE 4: DEPLOY TO TEST
+# ========================================
+- stage: DeployTest
+  displayName: 'Deploy ${{ parameters.SemanticModelName }} to Test'
+  dependsOn: DeployDev
+  condition: succeeded()
+  pool:
+    vmImage: '$(DefaultVmImage)'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/test-variables.yml
+  - template: /PowerBI-Deployment/${{ parameters.SemanticModelFolderPath }}/_Metadata/report-variables.yml
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/semantic-model-deploy-job.yml
+    parameters:
+      SemanticModelName: '${{ parameters.SemanticModelName }}'
+      SemanticModelFolderPath: '${{ parameters.SemanticModelFolderPath }}'
+      Environment: 'Test'
+      EnvironmentName: '$(EnvironmentName)' # From test-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+
+# ========================================
+# STAGE 5: DEPLOY TO PROD
+# ========================================
+- stage: DeployProd
+  displayName: 'Deploy ${{ parameters.SemanticModelName }} to Prod'
+  dependsOn: DeployTest
+  condition: succeeded()
+  pool:
+    vmImage: '$(DefaultVmImage)'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/prod-variables.yml
+  - template: /PowerBI-Deployment/${{ parameters.SemanticModelFolderPath }}/_Metadata/report-variables.yml
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/semantic-model-deploy-job.yml
+    parameters:
+      SemanticModelName: '${{ parameters.SemanticModelName }}'
+      SemanticModelFolderPath: '${{ parameters.SemanticModelFolderPath }}'
+      Environment: 'Prod'
+      EnvironmentName: '$(EnvironmentName)' # From prod-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+

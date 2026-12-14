@@ -1,0 +1,117 @@
+# DEPRECATED: This template is no longer called by pipeline templates.
+# Configuration values are now provided by YAML variable templates in:
+#   SharedResource/PipelineTemplates/Variables/
+#     - global-variables.yml   (DefaultVmImage, DefaultPoolName, RepositoryBasePath)
+#     - dev-variables.yml      (EnvironmentName, ServiceConnectionName, KeyVaultName, ResourceGroupName)
+#     - test-variables.yml     (EnvironmentName, ServiceConnectionName, KeyVaultName, ResourceGroupName)
+#     - prod-variables.yml     (EnvironmentName, ServiceConnectionName, KeyVaultName, ResourceGroupName)
+#     - sandbox-variables.yml  (EnvironmentName, ServiceConnectionName, KeyVaultName, ResourceGroupName)
+#
+# This file is retained for documentation and rollback purposes.
+#
+# Original description:
+# Load Config Values Template
+# This template loads configuration values from JSON files and sets them as pipeline variables
+# Use this at the beginning of stages that need config values
+
+steps:
+- task: PowerShell@2
+  name: LoadConfigValues
+  displayName: 'Load Configuration Values'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $ErrorActionPreference = 'Stop'
+      
+      # Resolve repository base path if not already set
+      if ([string]::IsNullOrEmpty($env:RepositoryBasePath)) {
+        $sourcesDir = "$(Build.SourcesDirectory)"
+        $repoBasePath = $null
+        
+        # Try common paths
+        $possiblePaths = @("PowerBI-Deployment", "PowerBI-Deployment", "PowerBI-Project")
+        foreach ($path in $possiblePaths) {
+          $testPath = "$sourcesDir/$path/SharedResource/Scripts"
+          if (Test-Path $testPath) {
+            $repoBasePath = $path
+            break
+          }
+        }
+        
+        if (-not [string]::IsNullOrEmpty($repoBasePath)) {
+          Write-Host "##vso[task.setvariable variable=RepositoryBasePath]$repoBasePath"
+        }
+      }
+      
+      $repoBasePath = if ($env:RepositoryBasePath) { $env:RepositoryBasePath } else { "PowerBI-Deployment" }
+      $configDir = "$(Build.SourcesDirectory)/$repoBasePath/zz_DevOps-Config"
+      
+      # Load environment config
+      $envConfigPath = "$configDir/devops-environments.json"
+      
+      if (Test-Path $envConfigPath) {
+        $envConfig = Get-Content $envConfigPath -Raw | ConvertFrom-Json
+        
+        # Set environment name variables
+        $envNames = @{
+          'Sandbox' = $envConfig.environments.sandbox.name.value
+          'Dev' = $envConfig.environments.dev.name.value
+          'Test' = $envConfig.environments.test.name.value
+          'Prod' = $envConfig.environments.prod.name.value
+        }
+        
+        foreach ($env in $envNames.Keys) {
+          $envName = $envNames[$env]
+          Write-Host "##vso[task.setvariable variable=EnvironmentName_$env;isOutput=true]$envName"
+          Write-Host "Set EnvironmentName_$env = $envName" -ForegroundColor Green
+        }
+        
+        # Note: All environments now follow the pattern: PowerBI-{Environment}
+      } else {
+        Write-Warning "Environment config not found, using pattern: PowerBI-{Environment}"
+        # Use naming pattern: PowerBI-{Environment}
+        Write-Host "##vso[task.setvariable variable=EnvironmentName_Sandbox;isOutput=true]PowerBI-Sandbox"
+        Write-Host "##vso[task.setvariable variable=EnvironmentName_Dev;isOutput=true]PowerBI-Dev"
+        Write-Host "##vso[task.setvariable variable=EnvironmentName_Test;isOutput=true]PowerBI-Test"
+        Write-Host "##vso[task.setvariable variable=EnvironmentName_Prod;isOutput=true]PowerBI-Prod"
+      }
+      
+      # Load DevOps config
+      $devOpsConfigPath = "$configDir/devops-devops-resources.json"
+      if (Test-Path $devOpsConfigPath) {
+        $devOpsConfig = Get-Content $devOpsConfigPath -Raw | ConvertFrom-Json
+
+        # Set variable group name
+        if ($devOpsConfig.variableGroups.existing.powerBIServicePrincipalSecrets.name) {
+          $vgName = $devOpsConfig.variableGroups.existing.powerBIServicePrincipalSecrets.name
+          Write-Host "##vso[task.setvariable variable=VariableGroupName]$vgName"
+          Write-Host "Set VariableGroupName = $vgName" -ForegroundColor Green
+        }
+
+        # Load per-environment service connections
+        if ($devOpsConfig.serviceConnections) {
+          $environments = @('dev', 'test', 'prod', 'sandbox')
+          foreach ($env in $environments) {
+            $scName = $devOpsConfig.serviceConnections.$env.value
+            if ($scName) {
+              $varName = "ServiceConnectionName_$($env.Substring(0,1).ToUpper() + $env.Substring(1))"
+              Write-Host "##vso[task.setvariable variable=$varName;isOutput=true]$scName"
+              Write-Host "Set $varName = $scName" -ForegroundColor Green
+            }
+          }
+        }
+
+        # Set pool config
+        if ($devOpsConfig.pools.default.poolName.value) {
+          $poolName = $devOpsConfig.pools.default.poolName.value
+          Write-Host "##vso[task.setvariable variable=DefaultPoolName]$poolName"
+        }
+
+        if ($devOpsConfig.pools.default.vmImage.value) {
+          $vmImage = $devOpsConfig.pools.default.vmImage.value
+          Write-Host "##vso[task.setvariable variable=DefaultVmImage]$vmImage"
+        }
+      } else {
+        Write-Warning "DevOps config not found, using defaults"
+      }
+

@@ -1,0 +1,19 @@
+{
+  "_roleDefinitions": {
+    "_comment": "Power BI Workspace Role Hierarchy and Permissions",
+    "hierarchy": "Admin > Member > Contributor > Viewer",
+    "roles": {
+      "Admin": "Full control - Can manage workspace settings, members, and all content",
+      "Member": "Content management + sharing - Can edit, publish, and share content",
+      "Contributor": "Content editing - Can publish and update reports/datasets",
+      "Viewer": "Read-only - Can view reports and dashboards only"
+    }
+  },
+  "environment": "Dev",
+  "members": [
+    {
+      "name": "workspace.admin@example.com",
+      "roles": "Admin"
+    } 
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "namingConvention": {
+    "format": {
+      "Dev": "Contoso-Sales [Dev]",
+      "Test": "Contoso-Sales [Test]",
+      "Sandbox": "Contoso-Sales [Sandbox]",
+      "Prod": "Contoso-Sales"
+    }
+  },
+  "workspaceName": "Contoso-Sales",
+  "type": "dataset",
+  "description": "",
+  "displayName": "Contoso Sales",
+  "environments": [
+    "Sandbox",
+    "Dev",
+    "Test",
+    "Prod"
+  ],
+  "capacity": {
+    "environmentMapping": {
+      "Dev": "nonProd",
+      "Test": "nonProd",
+      "Sandbox": "nonProd",
+      "Prod": "prod"
+    },
+    "prod": {
+      "premiumCapacityId": "EEC06467-0042-4ED0-A734-46424C0B7A3F"
+    },
+    "nonProd": {
+      "premiumCapacityId": "EEC06467-0042-4ED0-A734-46424C0B7A3F"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+# ============================================================================
+# AUTO-GENERATED - DO NOT EDIT DIRECTLY
+# Source: zz_DevOps-Config/devops-environments.yml
+# Script: SharedResource/Scripts/Sync-EnvironmentVariableTemplates.ps1
+# To modify values, edit devops-environments.yml and re-run the sync script.
+# ============================================================================
+#
+# Dev Environment Variables
+# Development environment configuration
+#
+# Usage: Include in Dev deploy stage variables section:
+#   variables:
+#   - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/dev-variables.yml
+
+variables:
+  - name: EnvironmentName
+    value: 'PowerBI-Dev'
+  - name: ServiceConnectionName
+    value: 'sc-contoso-pbi-dev'
+  - name: KeyVaultName
+    value: 'kv-contoso-pbi'
+  - name: ResourceGroupName
+    value: 'rg-contoso-pbi-dev'

@@ -1,0 +1,47 @@
+# Power BI Workspace Deployment Pipeline - {WorkspaceName}
+# This pipeline uses the centralized workspace-deploy-pipeline.yml template
+# All pipeline logic is managed centrally for easy updates across all workspaces
+#
+# To update pipeline behavior for all workspaces, edit:
+# PowerBI-Deployment/SharedResource/PipelineTemplates/workspace-deploy-pipeline.yml
+#
+# NOTE: This pipeline ONLY triggers on changes to this specific workspace.
+# Changes to SharedResource will NOT trigger this pipeline automatically.
+# If SharedResource templates are updated, manually trigger this pipeline to pick up changes.
+
+name: 'PowerBI-Deployment - {WorkspaceName}'
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    include:
+    - PowerBI-Deployment/01-PowerBI-Artifacts/{WorkspaceFolderName}/_Metadata/**
+
+pr:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    include:
+    - PowerBI-Deployment/01-PowerBI-Artifacts/{WorkspaceFolderName}/_Metadata/**
+
+variables:
+- group: Contoso-PowerBI-Secrets # Contains TenantId, KeyVaultName, ServiceConnectionName, ResourceGroupName
+
+# Pool definition required for Azure DevOps validation
+# Note: Template stages will use their own pool definitions, but root-level pool is needed for validation
+pool:
+  vmImage: 'windows-latest'
+
+stages:
+- template: /PowerBI-Deployment/SharedResource/PipelineTemplates/workspace-deploy-pipeline.yml
+  parameters:
+    WorkspaceName: '{WorkspaceName}'
+    ConfigFileName: '{ConfigFileName}'
+    WorkspaceFolderPath: 'PowerBI-Deployment/01-PowerBI-Artifacts/{WorkspaceFolderName}'
+    UseManagedIdentity: false # Set to true only if using self-hosted Azure VM agents with Managed Identity
+    SkipCapacityAssignment: false

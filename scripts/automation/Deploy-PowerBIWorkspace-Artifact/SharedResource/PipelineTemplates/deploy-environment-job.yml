@@ -1,0 +1,470 @@
+# Deploy Environment Job Template
+# Reusable job template for deploying to a specific environment
+# Used by workspace-deploy-pipeline.yml for each environment stage
+
+parameters:
+  - name: WorkspaceName
+    type: string
+  - name: Environment
+    type: string
+  - name: EnvironmentName
+    type: string
+    # Environment name is passed from parent pipeline via per-environment variable templates
+  - name: UseManagedIdentity
+    type: boolean
+    default: false
+  - name: SkipCapacityAssignment
+    type: boolean
+    default: false
+
+jobs:
+  - deployment: DeployTo${{ parameters.Environment }}
+    displayName: 'Deploy ${{ parameters.WorkspaceName }} to ${{ parameters.Environment }}'
+    environment: '${{ parameters.EnvironmentName }}'
+    pool:
+        vmImage: 'windows-latest'
+    strategy:
+        runOnce:
+            deploy:
+                steps:
+                  - checkout: none
+
+                  - download: current
+                    displayName: Download pipeline artifacts
+                    artifact: Deploy-PowerBIWorkspace-Artifact
+
+                  - task: PowerShell@2
+                    displayName: Install required PowerShell modules
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            # Module versions - Update these quarterly or when security patches are released
+                            # Last updated: 2024-11-24
+                            # Check latest versions: Find-Module -Name <ModuleName> | Select-Object Name, Version, PublishedDate
+                            $moduleVersions = @{
+                                'MicrosoftPowerBIMgmt' = '1.2.1111'  # Power BI management module - Latest available as of 2024-11-24
+                                'Az.Accounts'          = '2.15.0'    # Latest stable as of 2024-12-19
+                                'Az.KeyVault'          = '5.0.0'    # Latest stable as of 2024-12-19
+                                'Az.PowerBIEmbedded'   = '1.2.0'    # For Power BI Embedded A SKU capacity pause/resume
+                                'Az.Fabric'            = '1.0.0'    # For Microsoft Fabric F SKU capacity pause/resume
+                            }
+
+                            Write-Host "Installing required PowerShell modules with pinned versions..." -ForegroundColor Cyan
+
+                            foreach ($module in $moduleVersions.GetEnumerator()) {
+                                Write-Host "Installing $($module.Key) version $($module.Value)..." -ForegroundColor Yellow
+                                
+                                # First, verify the module exists in PowerShell Gallery
+                                $moduleSearch = Find-Module -Name $module.Key -ErrorAction SilentlyContinue
+                                if (-not $moduleSearch) {
+                                    Write-Error "Module '$($module.Key)' not found in PowerShell Gallery. Please verify the module name is correct."
+                                    throw "Module '$($module.Key)' not found in PowerShell Gallery."
+                                }
+                                
+                                # Check if the specific version exists
+                                $specificVersion = Find-Module -Name $module.Key -RequiredVersion $module.Value -ErrorAction SilentlyContinue
+                                if (-not $specificVersion) {
+                                    Write-Warning "Module $($module.Key) version $($module.Value) not found. Searching for available versions..."
+                                    $availableVersions = Find-Module -Name $module.Key -AllVersions -ErrorAction SilentlyContinue | Select-Object -First 10 Name, Version, PublishedDate
+                                    if ($availableVersions) {
+                                        Write-Host "Available versions of $($module.Key):" -ForegroundColor Yellow
+                                        $availableVersions | ForEach-Object { 
+                                            Write-Host "  - Version $($_.Version) (Published: $($_.PublishedDate))" -ForegroundColor Gray 
+                                        }
+                                        $latestVersion = (Find-Module -Name $module.Key -ErrorAction SilentlyContinue).Version
+                                        Write-Host "Latest available version: $latestVersion" -ForegroundColor Yellow
+                                        throw "Module $($module.Key) version $($module.Value) not found. Latest available: $latestVersion. Please update the version in the pipeline."
+                                    }
+                                    else {
+                                        throw "Module $($module.Key) found but unable to retrieve version information."
+                                    }
+                                }
+                                
+                                # Install the module
+                                Install-Module -Name $module.Key -RequiredVersion $module.Value -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+                                
+                                # Verify installation
+                                $installed = Get-Module -ListAvailable -Name $module.Key | Where-Object { $_.Version -eq [version]$module.Value }
+                                if ($installed) {
+                                    Write-Host "✓ $($module.Key) $($module.Value) installed successfully" -ForegroundColor Green
+                                }
+                                else {
+                                    throw "Failed to install $($module.Key) version $($module.Value)"
+                                }
+                            }
+
+                            Write-Host "`nAll modules installed successfully" -ForegroundColor Green
+
+                  - task: PowerShell@2
+                    displayName: 'Install YAML Module'
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            if (-not (Get-Module -ListAvailable -Name powershell-yaml)) {
+                                Install-Module powershell-yaml -Force -Scope CurrentUser -AllowClobber
+                            }
+                            Import-Module powershell-yaml
+                            Write-Host "powershell-yaml module ready" -ForegroundColor Green
+
+                  # Step disabled: Key Vault access via private endpoint or existing network rules; set condition to succeeded() to re-enable dynamic IP whitelist
+                  - task: AzurePowerShell@5
+                    condition: false
+                    displayName: Add IP to KeyVault ${{ parameters.WorkspaceName }}
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        azurePowerShellVersion: latestVersion
+                        scriptType: inlineScript
+                        Inline: |
+                            # Try Azure metadata service first (most reliable)
+                            $ipAddress = $null
+                            try {
+                                $metadataEndpoint = "http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01&format=text"
+                                $ipAddress = (Invoke-RestMethod -Uri $metadataEndpoint -Headers @{Metadata="true"} -TimeoutSec 5 -ErrorAction Stop).Trim()
+                                
+                                # Validate that we actually got an IP address (not empty string)
+                                if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+                                    Write-Warning "Azure metadata service returned empty IP address, trying fallback methods..."
+                                    throw "Empty IP address returned from metadata service"
+                                }
+                                
+                                Write-Host "Retrieved IP from Azure metadata service: $ipAddress" -ForegroundColor Green
+                            }
+                            catch {
+                                Write-Warning "Azure metadata service unavailable or returned empty value, trying fallback methods..."
+                                
+                                # Try Azure DevOps agent IP from environment variable
+                                # Note: Agent.IPAddress may not be available on hosted agents
+                                $agentIp = $env:AGENT_IPADDRESS
+                                if ([string]::IsNullOrWhiteSpace($agentIp)) {
+                                    # Try alternative environment variable name
+                                    $agentIp = $env:SYSTEM_AGENT_IPADDRESS
+                                }
+                                
+                                if (-not [string]::IsNullOrWhiteSpace($agentIp)) {
+                                    $ipAddress = $agentIp
+                                    Write-Host "Retrieved IP from Agent environment variable: $ipAddress" -ForegroundColor Yellow
+                                }
+                                else {
+                                    Write-Warning "Agent IP address not available, using AzureCloud service tag"
+                                    $ipAddress = "AzureCloud"
+                                }
+                            }
+
+                            Write-Host "IP Address: $ipAddress" -ForegroundColor Yellow
+                            Write-Host "Key Vault Name: $(KeyVaultName)" -ForegroundColor Yellow
+
+                            # Final validation: check if we have a valid IP address
+                            $hasValidIp = $false
+                            if (-not [string]::IsNullOrWhiteSpace($ipAddress) -and $ipAddress -match '^(\d{1,3}\.){3}\d{1,3}$') {
+                                $hasValidIp = $true
+                            }
+
+                            if ($hasValidIp) {
+                                # We have a valid IP address, add it to Key Vault network rules
+                                Add-AzKeyVaultNetworkRule -ResourceGroupName "$(ResourceGroupName)" -VaultName "$(KeyVaultName)" -IpAddressRange "$ipAddress/32"
+                                Write-Host "Added IP address $ipAddress/32 to Key Vault" -ForegroundColor Green
+                                Write-Host "##vso[task.setvariable variable=ipAddress]$ipAddress"
+                            }
+                            else {
+                                # No valid IP address available (common for hosted agents with dynamic IPs)
+                                Write-Warning "No valid IP address available for Key Vault network rule."
+                                Write-Warning "This is expected for Azure DevOps hosted agents with dynamic IP addresses."
+                                Write-Warning "Ensure Key Vault network rules allow access from Azure services or configure appropriate firewall rules."
+                                Write-Warning "Skipping IP whitelisting step - Key Vault access will depend on existing network rules."
+                                
+                                # Set ipAddress to empty so cleanup task knows to skip removal
+                                $ipAddress = ""
+                                Write-Host "##vso[task.setvariable variable=ipAddress]$ipAddress"
+                            }
+
+                  - task: AzureKeyVault@1
+                    displayName: Get key vault secret(s) for ${{ parameters.WorkspaceName }}
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        KeyVaultName: '$(KeyVaultName)'
+                        SecretsFilter: '*'
+
+                  - task: PowerShell@2
+                    displayName: Resume Capacity for ${{ parameters.Environment }}
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            # Import required modules
+                            Import-Module Az.Accounts -Force -ErrorAction SilentlyContinue
+                            Import-Module Az.PowerBIEmbedded -Force -ErrorAction SilentlyContinue
+                            Import-Module Az.Fabric -Force -ErrorAction SilentlyContinue
+
+                            $scriptPath = "$(ScriptsPath)/Set-FabricCapacityState.ps1"
+                            if (-not (Test-Path $scriptPath)) {
+                                Write-Warning "Set-FabricCapacityState.ps1 not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            $capacityConfigPath = "$(ArtifactPath)/zz_FabricCapacity/capacity-config.yml"
+                            if (-not (Test-Path $capacityConfigPath)) {
+                                Write-Warning "capacity-config.yml not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            # Get credentials from environment variables (SECURE: no inline interpolation)
+                            $clientId = $env:SP_CLIENT_ID
+                            $clientSecret = $env:SP_CLIENT_SECRET
+
+                            if ([string]::IsNullOrWhiteSpace($clientId)) {
+                                throw "SP_CLIENT_ID not set. Verify Service Principal credentials are configured in Key Vault."
+                            }
+                            if ([string]::IsNullOrWhiteSpace($clientSecret)) {
+                                throw "SP_CLIENT_SECRET not set. Verify Service Principal credentials are configured in Key Vault."
+                            }
+
+                            Write-Host "Using Service Principal for ${{ parameters.Environment }}" -ForegroundColor Cyan
+                            $secureSecret = ConvertTo-SecureString -String $clientSecret -AsPlainText -Force
+
+                            & $scriptPath `
+                                -Environment '${{ parameters.Environment }}' `
+                                -WorkspaceConfigPath "$(ConfigFilePath)" `
+                                -CapacityConfigPath $capacityConfigPath `
+                                -Action 'Resume' `
+                                -TenantId $env:TENANT_ID `
+                                -ClientId $clientId `
+                                -ClientSecret $secureSecret
+                        failOnStderr: true
+                    env:
+                        TENANT_ID: $(TenantId)
+                        SP_CLIENT_ID: $(ServicePrincipalClientId)
+                        SP_CLIENT_SECRET: $(pbi-svc-user-password)
+
+                  - task: PowerShell@2
+                    displayName: Deploy Power BI Workspace to ${{ parameters.Environment }}
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            Write-Host "========================================" -ForegroundColor Cyan
+                            Write-Host "Power BI Workspace Deployment - ${{ parameters.Environment }}" -ForegroundColor Cyan
+                            Write-Host "========================================" -ForegroundColor Cyan
+                            Write-Host ""
+
+                            # Import WorkspaceManager module
+                            $modulePath = "$(ModulePath)/WorkspaceManager.psm1"
+                            Write-Host "Importing WorkspaceManager module from: $modulePath" -ForegroundColor Yellow
+
+                            if (-not (Test-Path $modulePath)) {
+                                throw "WorkspaceManager module not found at: $modulePath"
+                            }
+
+                            Import-Module $modulePath -Force -ErrorAction Stop
+                            Write-Host "WorkspaceManager module imported successfully." -ForegroundColor Green
+
+                            # Verify config file exists
+                            $configPath = "$(ConfigFilePath)"
+                            Write-Host "Configuration file path: $configPath" -ForegroundColor Yellow
+
+                            if (-not (Test-Path $configPath)) {
+                                throw "Configuration file not found at: $configPath"
+                            }
+
+                            Write-Host "Configuration file found." -ForegroundColor Green
+
+                            # Authenticate to Power BI
+                            Write-Host "`nAuthenticating to Power BI Service..." -ForegroundColor Cyan
+
+                            # Get credentials from environment variables (SECURE: no inline interpolation)
+                            $tenantId = $env:TENANT_ID
+                            $useManagedIdentityParam = '${{ parameters.UseManagedIdentity }}'
+                            $useManagedIdentity = ($useManagedIdentityParam -eq 'true')
+                            $userAssignedIdentityClientId = "$(UserAssignedIdentityClientId)"
+                            $servicePrincipalClientId = $env:SP_CLIENT_ID
+                            $servicePrincipalSecret = $env:SP_CLIENT_SECRET
+
+                            # Prioritize Service Principal authentication (works on hosted agents)
+                            # Managed Identity only works on Azure VMs/App Services with Managed Identity enabled
+                            if ($servicePrincipalClientId -and $servicePrincipalSecret) {
+                                Write-Host "Using Service Principal authentication..." -ForegroundColor Yellow
+                                
+                                # Use shared authentication script (mandatory)
+                                $authScriptPath = "$(ScriptsPath)/Connect-PowerBIWithServicePrincipal.ps1"
+                                
+                                if (-not (Test-Path $authScriptPath)) {
+                                    throw "Authentication script not found at: $authScriptPath. The shared script Connect-PowerBIWithServicePrincipal.ps1 must be available."
+                                }
+                                
+                                Write-Host "Using shared authentication script: $authScriptPath" -ForegroundColor Cyan
+                                $secureSecret = ConvertTo-SecureString -String $servicePrincipalSecret -AsPlainText -Force
+                                
+                                & $authScriptPath -TenantId $tenantId -ClientId $servicePrincipalClientId -ClientSecret $secureSecret
+                                
+                                if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) {
+                                    throw "Failed to authenticate to Power BI Service. Authentication script exited with code: $LASTEXITCODE. Check Service Principal credentials and permissions."
+                                }
+                            }
+                            elseif ($useManagedIdentity) {
+                                Write-Host "Using Managed Identity authentication..." -ForegroundColor Yellow
+                                Write-Warning "Managed Identity only works on Azure VMs/App Services with Managed Identity enabled. For hosted agents, use Service Principal authentication."
+                                
+                                # Use shared Managed Identity authentication script (mandatory)
+                                $authScriptPath = "$(ScriptsPath)/Connect-PowerBIWithManagedIdentity.ps1"
+                                
+                                if (-not (Test-Path $authScriptPath)) {
+                                    throw "Managed Identity authentication script not found at: $authScriptPath. The shared script Connect-PowerBIWithManagedIdentity.ps1 must be available."
+                                }
+                                
+                                Write-Host "Using shared Managed Identity authentication script: $authScriptPath" -ForegroundColor Cyan
+                                
+                                $scriptParams = @{
+                                    TenantId = $tenantId
+                                }
+                                
+                                if ($userAssignedIdentityClientId) {
+                                    $scriptParams['UserAssignedIdentityClientId'] = $userAssignedIdentityClientId
+                                }
+                                
+                                & $authScriptPath @scriptParams
+                                
+                                if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) {
+                                    throw "Failed to authenticate to Power BI Service using Managed Identity. Authentication script exited with code: $LASTEXITCODE. Check Managed Identity configuration and permissions."
+                                }
+                            }
+                            else {
+                                throw "ServicePrincipalClientId and ServicePrincipalSecret must be provided. Managed Identity is not supported on hosted agents."
+                            }
+
+                            # Verify connection
+                            $workspaces = Get-PowerBIWorkspace -ErrorAction SilentlyContinue
+                            if ($null -ne $workspaces) {
+                                Write-Host "Successfully authenticated to Power BI Service!" -ForegroundColor Green
+                            }
+                            else {
+                                Write-Warning "Connected but unable to retrieve workspaces. Verify permissions."
+                            }
+
+                            # Deploy workspace for specific environment
+                            Write-Host "`n========================================" -ForegroundColor Cyan
+                            Write-Host "Deploying Workspace to ${{ parameters.Environment }}" -ForegroundColor Cyan
+                            Write-Host "========================================" -ForegroundColor Cyan
+                            Write-Host ""
+
+                            $skipCapacityParam = '${{ parameters.SkipCapacityAssignment }}'
+                            $skipCapacity = ($skipCapacityParam -eq 'true')
+
+                            Write-Host "Configuration file: $configPath" -ForegroundColor Yellow
+                            Write-Host "Target environment: ${{ parameters.Environment }}" -ForegroundColor Yellow
+                            Write-Host "Skip capacity assignment: $skipCapacity" -ForegroundColor Yellow
+                            Write-Host ""
+
+                            # Call New-WorkspacesFromConfig with specific Environment parameter
+                            New-WorkspacesFromConfig `
+                                -ConfigPath $configPath `
+                                -Environment "${{ parameters.Environment }}" `
+                                -SkipCapacityAssignment:$skipCapacity `
+                                -Verbose
+
+                            Write-Host "`n========================================" -ForegroundColor Green
+                            Write-Host "Workspace deployment to ${{ parameters.Environment }} completed successfully!" -ForegroundColor Green
+                            Write-Host "========================================" -ForegroundColor Green
+                        failOnStderr: true
+                    env:
+                        TENANT_ID: $(TenantId)
+                        SP_CLIENT_ID: $(ServicePrincipalClientId)
+                        SP_CLIENT_SECRET: $(pbi-svc-user-password)
+
+                  - task: AzurePowerShell@5
+                    displayName: Remove IP from KeyVault ${{ parameters.WorkspaceName }}
+                    inputs:
+                        azureSubscription: '$(ServiceConnectionName)'
+                        azurePowerShellVersion: latestVersion
+                        scriptType: inlineScript
+                        Inline: |
+                            # Retrieve IP address from pipeline variable (set in previous task)
+                            # Use environment variable syntax for Azure DevOps variables in PowerShell
+                            $ipAddress = $env:ipAddress
+
+                            # Fallback: try Azure DevOps variable syntax if environment variable not set
+                            if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+                                $ipAddress = "$(ipAddress)"
+                            }
+
+                            if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+                                Write-Warning "IP address variable not found, skipping cleanup"
+                                Write-Warning "This is expected if the 'Add IP to KeyVault' task did not run or failed"
+                                exit 0
+                            }
+
+                            Write-Host "Removing IP address: $ipAddress" -ForegroundColor Yellow
+                            Write-Host "Key Vault Name: $(KeyVaultName)" -ForegroundColor Yellow
+
+                            try {
+                                if ($ipAddress -eq "AzureCloud") {
+                                    # Remove service tag
+                                    Remove-AzKeyVaultNetworkRule -ResourceGroupName "$(ResourceGroupName)" -VaultName "$(KeyVaultName)" -IpAddressRange "AzureCloud"
+                                    Write-Host "Removed AzureCloud service tag from Key Vault" -ForegroundColor Green
+                                }
+                                else {
+                                    # Remove specific IP
+                                    Remove-AzKeyVaultNetworkRule -ResourceGroupName "$(ResourceGroupName)" -VaultName "$(KeyVaultName)" -IpAddressRange "$ipAddress/32"
+                                    Write-Host "Removed IP address $ipAddress/32 from Key Vault" -ForegroundColor Green
+                                }
+                            }
+                            catch {
+                                Write-Warning "Failed to remove IP from Key Vault: $_"
+                                Write-Warning "This is not critical - IP will expire or can be removed manually"
+                            }
+                    condition: always()
+
+                  - task: PowerShell@2
+                    displayName: Pause Capacity for ${{ parameters.Environment }}
+                    condition: always()
+                    inputs:
+                        targetType: 'inline'
+                        script: |
+                            $ErrorActionPreference = 'Stop'
+
+                            # Import required modules
+                            Import-Module Az.Accounts -Force -ErrorAction SilentlyContinue
+                            Import-Module Az.PowerBIEmbedded -Force -ErrorAction SilentlyContinue
+                            Import-Module Az.Fabric -Force -ErrorAction SilentlyContinue
+
+                            $scriptPath = "$(ScriptsPath)/Set-FabricCapacityState.ps1"
+                            if (-not (Test-Path $scriptPath)) {
+                                Write-Warning "Set-FabricCapacityState.ps1 not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            $capacityConfigPath = "$(ArtifactPath)/zz_FabricCapacity/capacity-config.yml"
+                            if (-not (Test-Path $capacityConfigPath)) {
+                                Write-Warning "capacity-config.yml not found. Skipping capacity management."
+                                exit 0
+                            }
+
+                            # Get credentials from environment variables (SECURE: no inline interpolation)
+                            $clientId = $env:SP_CLIENT_ID
+                            $clientSecret = $env:SP_CLIENT_SECRET
+
+                            if ([string]::IsNullOrWhiteSpace($clientId)) {
+                                throw "SP_CLIENT_ID not set. Verify Service Principal credentials are configured in Key Vault."
+                            }
+                            if ([string]::IsNullOrWhiteSpace($clientSecret)) {
+                                throw "SP_CLIENT_SECRET not set. Verify Service Principal credentials are configured in Key Vault."
+                            }
+
+                            Write-Host "Using Service Principal for ${{ parameters.Environment }}" -ForegroundColor Cyan
+                            $secureSecret = ConvertTo-SecureString -String $clientSecret -AsPlainText -Force
+
+                            & $scriptPath `
+                                -Environment '${{ parameters.Environment }}' `
+                                -WorkspaceConfigPath "$(ConfigFilePath)" `
+                                -CapacityConfigPath $capacityConfigPath `
+                                -Action 'Pause' `
+                                -TenantId $env:TENANT_ID `
+                                -ClientId $clientId `
+                                -ClientSecret $secureSecret
+                        failOnStderr: true
+                    env:
+                        TENANT_ID: $(TenantId)
+                        SP_CLIENT_ID: $(ServicePrincipalClientId)
+                        SP_CLIENT_SECRET: $(pbi-svc-user-password)

@@ -1,0 +1,23 @@
+# ============================================================================
+# AUTO-GENERATED - DO NOT EDIT DIRECTLY
+# Source: zz_DevOps-Config/devops-environments.yml
+# Script: SharedResource/Scripts/Sync-EnvironmentVariableTemplates.ps1
+# To modify values, edit devops-environments.yml and re-run the sync script.
+# ============================================================================
+#
+# Prod Environment Variables
+# Production environment configuration
+#
+# Usage: Include in Prod deploy stage variables section:
+#   variables:
+#   - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/prod-variables.yml
+
+variables:
+  - name: EnvironmentName
+    value: 'PowerBI-Prod'
+  - name: ServiceConnectionName
+    value: 'sc-contoso-pbi-prod'
+  - name: KeyVaultName
+    value: 'kv-contoso-pbi'
+  - name: ResourceGroupName
+    value: 'rg-contoso-pbi'

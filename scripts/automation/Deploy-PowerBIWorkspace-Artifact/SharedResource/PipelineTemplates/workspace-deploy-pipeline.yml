@@ -1,0 +1,501 @@
+# Workspace Deployment Pipeline Template
+# This template provides a reusable pipeline structure for deploying any Power BI workspace
+# All workspace-specific pipelines should use this template for centralized management
+#
+# Parameters:
+#   WorkspaceName: Name of the workspace (e.g., "Contoso-Test", "Contoso-Datasets")
+#   ConfigFileName: Name of the config file (e.g., "workspace-config.yml")
+#   WorkspaceFolderPath: Path to workspace folder from repo root (e.g., "PowerBI-Deployment/01-PowerBI-Artifacts/Contoso-Test")
+#   UseManagedIdentity: Use Managed Identity authentication (default: false - Service Principal is recommended for hosted agents)
+#   SkipCapacityAssignment: Skip Premium capacity assignment (default: false)
+#   DeploySandbox: Deploy to Sandbox environment (default: false - optional)
+
+parameters:
+- name: WorkspaceName
+  displayName: 'Workspace Name'
+  type: string
+  default: ''
+- name: ConfigFileName
+  displayName: 'Configuration File Name'
+  type: string
+  default: ''
+- name: WorkspaceFolderPath
+  displayName: 'Workspace Folder Path'
+  type: string
+  default: ''
+- name: UseManagedIdentity
+  displayName: 'Use Managed Identity'
+  type: boolean
+  default: false
+- name: SkipCapacityAssignment
+  displayName: 'Skip Capacity Assignment'
+  type: boolean
+  default: false
+- name: DeploySandbox
+  displayName: 'Deploy Sandbox Environment'
+  type: boolean
+  default: false
+
+# Note: Triggers and variables should be defined in the workspace-specific pipeline file
+# This template only contains the stages
+
+stages:
+# ========================================
+# STAGE 1: BUILD ARTIFACT
+# ========================================
+- stage: Build
+  displayName: 'Build ${{ parameters.WorkspaceName }} Workspace Deployment Artifact'
+  pool:
+    vmImage: 'windows-latest'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  jobs:
+  - job: BuildArtifact
+    displayName: 'Build and Publish Artifact'
+
+    steps:
+    - checkout: self
+      path: 's'
+      lfs: true
+
+    - task: PowerShell@2
+      displayName: 'Validate Configuration File'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "========================================" -ForegroundColor Cyan
+          Write-Host "Validating ${{ parameters.WorkspaceName }} Workspace Configuration" -ForegroundColor Cyan
+          Write-Host "========================================" -ForegroundColor Cyan
+          Write-Host ""
+
+          # Validate WorkspaceFolderPath parameter
+          $workspaceFolderPath = "${{ parameters.WorkspaceFolderPath }}"
+          if ([string]::IsNullOrWhiteSpace($workspaceFolderPath)) {
+              Write-Error "WorkspaceFolderPath parameter is required but was not provided or is empty."
+              exit 1
+          }
+
+          # Construct path using Join-Path to handle path separators correctly
+          $sourcesDir = "$(Build.SourcesDirectory)"
+          Write-Host "Build.SourcesDirectory: $sourcesDir" -ForegroundColor Yellow
+
+          # Determine the actual checkout path
+          # When using checkout: self with path: 's', code is checked out to $(Build.SourcesDirectory)/s
+          # But Build.SourcesDirectory might already be the checkout location
+          # Try both locations to find where the code actually is
+          $checkoutPathOption1 = Join-Path $sourcesDir "s"
+          $checkoutPathOption2 = $sourcesDir
+
+          Write-Host "Checking for checkout path at: $checkoutPathOption1" -ForegroundColor Yellow
+          Write-Host "Checking for checkout path at: $checkoutPathOption2" -ForegroundColor Yellow
+
+          # Check which path contains the PowerBI-Deployment folder
+          $checkoutPath = $null
+          if (Test-Path (Join-Path $checkoutPathOption1 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption1
+              Write-Host "Found PowerBI-Deployment in checkout path: $checkoutPath" -ForegroundColor Green
+          }
+          elseif (Test-Path (Join-Path $checkoutPathOption2 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption2
+              Write-Host "Found PowerBI-Deployment in Build.SourcesDirectory: $checkoutPath" -ForegroundColor Green
+          }
+          else {
+              Write-Error "Could not find PowerBI-Deployment folder in either location:"
+              Write-Host "  - $checkoutPathOption1" -ForegroundColor Red
+              Write-Host "  - $checkoutPathOption2" -ForegroundColor Red
+              exit 1
+          }
+
+          # Config file is in the workspace's _Metadata folder
+          $workspacePath = Join-Path $checkoutPath $workspaceFolderPath
+          $metadataPath = Join-Path $workspacePath "_Metadata"
+          # Resolve workspace-config path (.yml preferred, .json fallback)
+          $configPathYml = Join-Path $metadataPath "workspace-config.yml"
+          $configPathJson = Join-Path $metadataPath "workspace-config.yml"
+          $configPath = if (Test-Path $configPathYml) { $configPathYml } elseif (Test-Path $configPathJson) { $configPathJson } else { $configPathYml }
+
+          Write-Host "Checkout path: $checkoutPath" -ForegroundColor Yellow
+          Write-Host "Workspace folder path: $workspaceFolderPath" -ForegroundColor Yellow
+          Write-Host "Workspace path: $workspacePath" -ForegroundColor Yellow
+          Write-Host "Metadata path: $metadataPath" -ForegroundColor Yellow
+          Write-Host "Config file path: $configPath" -ForegroundColor Yellow
+          Write-Host ""
+
+          # Additional debugging: Show what actually exists
+          Write-Host "=== Debugging Information ===" -ForegroundColor Cyan
+          Write-Host "Build.SourcesDirectory exists: $(Test-Path $sourcesDir)" -ForegroundColor Cyan
+          if (Test-Path $sourcesDir) {
+              Write-Host "Contents of Build.SourcesDirectory:" -ForegroundColor Cyan
+              Get-ChildItem $sourcesDir | Select-Object Name, PSIsContainer | Format-Table -AutoSize
+          }
+          Write-Host "Checkout path exists: $(Test-Path $checkoutPath)" -ForegroundColor Cyan
+          if (Test-Path $checkoutPath) {
+              Write-Host "Contents of checkout path:" -ForegroundColor Cyan
+              Get-ChildItem $checkoutPath | Select-Object Name, PSIsContainer | Format-Table -AutoSize
+          }
+          Write-Host "=============================" -ForegroundColor Cyan
+          Write-Host ""
+
+          # Debug: Check if workspace directory exists
+          if (-not (Test-Path $workspacePath)) {
+              Write-Error "Workspace directory does not exist: $workspacePath"
+              Write-Host "Available directories in checkout path:" -ForegroundColor Yellow
+              Get-ChildItem $checkoutPath -Directory -Recurse -Depth 2 | ForEach-Object { Write-Host "  - $($_.FullName)" -ForegroundColor Yellow }
+              exit 1
+          }
+
+          # Debug: Check if _Metadata directory exists
+          if (-not (Test-Path $metadataPath)) {
+              Write-Error "Workspace _Metadata directory does not exist: $metadataPath"
+              Write-Host "Available directories in workspace path:" -ForegroundColor Yellow
+              Get-ChildItem $workspacePath -Directory | ForEach-Object { Write-Host "  - $($_.Name)" -ForegroundColor Yellow }
+              exit 1
+          }
+
+          # Debug: List files in _Metadata directory
+          Write-Host "Files in _Metadata directory:" -ForegroundColor Cyan
+          Get-ChildItem $metadataPath -File | ForEach-Object { Write-Host "  - $($_.Name)" -ForegroundColor Cyan }
+          Write-Host ""
+
+          if (-not (Test-Path $configPath)) {
+              Write-Error "Configuration file not found: $configPath"
+              Write-Host "Please verify that:" -ForegroundColor Red
+              Write-Host "  1. The WorkspaceFolderPath parameter is set correctly: '$workspaceFolderPath'" -ForegroundColor Red
+              Write-Host "  2. The file 'workspace-config.yml' (or .json) exists in the workspace's _Metadata folder" -ForegroundColor Red
+              Write-Host "  3. The checkout path is correct: $checkoutPath" -ForegroundColor Red
+              exit 1
+          }
+
+          Write-Host "Configuration file found: $configPath" -ForegroundColor Green
+
+          # Validate configuration file (YAML or JSON)
+          try {
+              Write-Host "Reading configuration file..." -ForegroundColor Yellow
+              $configContent = Get-Content $configPath -Raw -ErrorAction Stop
+              Write-Host "File read successfully, length: $($configContent.Length) characters" -ForegroundColor Green
+
+              if ($configPath.EndsWith('.yml') -or $configPath.EndsWith('.yaml')) {
+                  Write-Host "Parsing YAML..." -ForegroundColor Yellow
+                  if (-not (Get-Module -ListAvailable -Name powershell-yaml)) {
+                      Install-Module powershell-yaml -Force -Scope CurrentUser -AllowClobber
+                  }
+                  Import-Module powershell-yaml -ErrorAction SilentlyContinue
+                  $yaml = ConvertFrom-Yaml $configContent
+                  $config = $yaml | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+                  Write-Host "✓ Valid YAML" -ForegroundColor Green
+              } else {
+                  Write-Host "Parsing JSON..." -ForegroundColor Yellow
+                  $config = $configContent | ConvertFrom-Json -ErrorAction Stop
+                  Write-Host "✓ Valid JSON" -ForegroundColor Green
+              }
+              
+              # Check required fields
+              $requiredFields = @('workspaceName', 'environments', 'capacity', 'namingConvention')
+              $missingFields = @()
+              foreach ($field in $requiredFields) {
+                  if (-not $config.PSObject.Properties.Name -contains $field) {
+                      $missingFields += $field
+                  }
+              }
+              
+              if ($missingFields.Count -gt 0) {
+                  Write-Warning "Missing required fields: $($missingFields -join ', ')"
+              }
+              else {
+                  Write-Host "✓ All required fields present" -ForegroundColor Green
+              }
+              
+              # Check for template values
+              if ($config.workspaceName -eq "Workspace Name") {
+                  Write-Warning "⚠ Workspace name is still using template value. Please update workspace-config.yml in $workspaceFolderPath/_Metadata/"
+              }
+              if ($config.capacity.prod.premiumCapacityId -eq "PROD-CAPACITY-ID-HERE") {
+                  Write-Warning "⚠ Production capacity ID is still using placeholder. Please update workspace-config.yml in $workspaceFolderPath/_Metadata/"
+              }
+              if ($config.capacity.nonProd.premiumCapacityId -eq "NON-PROD-CAPACITY-ID-HERE") {
+                  Write-Warning "⚠ Non-production capacity ID is still using placeholder. Please update workspace-config.yml in $workspaceFolderPath/_Metadata/"
+              }
+          }
+          catch {
+              Write-Error "Failed to parse JSON configuration file: $_"
+              Write-Host "Error details:" -ForegroundColor Red
+              Write-Host "  Error Message: $($_.Exception.Message)" -ForegroundColor Red
+              Write-Host "  Error Type: $($_.Exception.GetType().FullName)" -ForegroundColor Red
+              if ($_.Exception.InnerException) {
+                  Write-Host "  Inner Exception: $($_.Exception.InnerException.Message)" -ForegroundColor Red
+              }
+              Write-Host "  Stack Trace: $($_.ScriptStackTrace)" -ForegroundColor Red
+              exit 1
+          }
+
+          Write-Host ""
+          Write-Host "Validation completed." -ForegroundColor Green
+
+    - task: PowerShell@2
+      displayName: 'Copy Workspace Configuration and Metadata Files'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $sourcesDir = "$(Build.SourcesDirectory)"
+
+          # Determine checkout path (same logic as validation step)
+          $checkoutPathOption1 = Join-Path $sourcesDir "s"
+          $checkoutPathOption2 = $sourcesDir
+
+          $checkoutPath = $null
+          if (Test-Path (Join-Path $checkoutPathOption1 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption1
+          }
+          elseif (Test-Path (Join-Path $checkoutPathOption2 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption2
+          }
+          else {
+              throw "Could not find PowerBI-Deployment folder"
+          }
+
+          $sourceMetadataPath = Join-Path $checkoutPath "${{ parameters.WorkspaceFolderPath }}/_Metadata"
+          $targetMetadataPath = "$(Build.ArtifactStagingDirectory)/Deploy-PowerBIWorkspace-Artifact/${{ parameters.WorkspaceFolderPath }}/_Metadata"
+
+          Write-Host "Source metadata path: $sourceMetadataPath" -ForegroundColor Yellow
+          Write-Host "Target metadata path: $targetMetadataPath" -ForegroundColor Yellow
+
+          # Create target directory structure
+          New-Item -ItemType Directory -Path $targetMetadataPath -Force | Out-Null
+
+          # Copy workspace-config (.yml preferred, .json fallback)
+          $configSourceYml = Join-Path $sourceMetadataPath "workspace-config.yml"
+          $configSourceJson = Join-Path $sourceMetadataPath "workspace-config.yml"
+          if (Test-Path $configSourceYml) {
+              Copy-Item -Path $configSourceYml -Destination (Join-Path $targetMetadataPath "workspace-config.yml") -Force
+              Write-Host "Copied workspace-config.yml" -ForegroundColor Green
+          }
+          if (Test-Path $configSourceJson) {
+              Copy-Item -Path $configSourceJson -Destination (Join-Path $targetMetadataPath "workspace-config.yml") -Force
+              Write-Host "Copied workspace-config.yml" -ForegroundColor Green
+          }
+
+          # Copy member files (.yml and .json)
+          $memberFilesYml = Get-ChildItem -Path $sourceMetadataPath -Filter "*-members.yml" -ErrorAction SilentlyContinue
+          $memberFilesJson = Get-ChildItem -Path $sourceMetadataPath -Filter "*-members.json" -ErrorAction SilentlyContinue
+          $allMemberFiles = @()
+          if ($memberFilesYml) { $allMemberFiles += $memberFilesYml }
+          if ($memberFilesJson) { $allMemberFiles += $memberFilesJson }
+          foreach ($file in $allMemberFiles) {
+              Copy-Item -Path $file.FullName -Destination (Join-Path $targetMetadataPath $file.Name) -Force
+              Write-Host "Copied $($file.Name)" -ForegroundColor Green
+          }
+
+          # Copy workspace-variables.yml if it exists
+          $workspaceVarsSource = Join-Path $sourceMetadataPath "workspace-variables.yml"
+          if (Test-Path $workspaceVarsSource) {
+              Copy-Item -Path $workspaceVarsSource -Destination (Join-Path $targetMetadataPath "workspace-variables.yml") -Force
+              Write-Host "Copied workspace-variables.yml" -ForegroundColor Green
+          }
+
+          Write-Host "All workspace metadata files copied successfully" -ForegroundColor Green
+
+    - task: PowerShell@2
+      displayName: 'Copy SharedResource Modules and Scripts'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $sourcesDir = "$(Build.SourcesDirectory)"
+
+          # Determine checkout path (same logic as validation step)
+          $checkoutPathOption1 = Join-Path $sourcesDir "s"
+          $checkoutPathOption2 = $sourcesDir
+
+          $checkoutPath = $null
+          if (Test-Path (Join-Path $checkoutPathOption1 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption1
+          }
+          elseif (Test-Path (Join-Path $checkoutPathOption2 "PowerBI-Deployment")) {
+              $checkoutPath = $checkoutPathOption2
+          }
+          else {
+              throw "Could not find PowerBI-Deployment folder"
+          }
+
+          Write-Host "Using checkout path: $checkoutPath" -ForegroundColor Yellow
+
+          # Copy SharedResource Modules
+          $modulesSource = Join-Path $checkoutPath "PowerBI-Deployment/SharedResource/Modules"
+          $modulesTarget = "$(Build.ArtifactStagingDirectory)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Modules"
+
+          if (Test-Path $modulesSource) {
+              Write-Host "Copying SharedResource Modules..." -ForegroundColor Yellow
+              New-Item -ItemType Directory -Path $modulesTarget -Force | Out-Null
+              Copy-Item -Path "$modulesSource\*" -Destination $modulesTarget -Recurse -Force
+              Write-Host "✓ Copied SharedResource Modules" -ForegroundColor Green
+          }
+          else {
+              Write-Warning "SharedResource Modules folder not found at: $modulesSource"
+          }
+
+          # Copy SharedResource Scripts
+          $scriptsSource = Join-Path $checkoutPath "PowerBI-Deployment/SharedResource/Scripts"
+          $scriptsTarget = "$(Build.ArtifactStagingDirectory)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Scripts"
+
+          if (Test-Path $scriptsSource) {
+              Write-Host "Copying SharedResource Scripts..." -ForegroundColor Yellow
+              New-Item -ItemType Directory -Path $scriptsTarget -Force | Out-Null
+              Copy-Item -Path "$scriptsSource\*" -Destination $scriptsTarget -Recurse -Force
+              Write-Host "✓ Copied SharedResource Scripts" -ForegroundColor Green
+          }
+          else {
+              Write-Warning "SharedResource Scripts folder not found at: $scriptsSource"
+          }
+
+          Write-Host "All SharedResource files copied successfully" -ForegroundColor Green
+
+          # Copy zz_FabricCapacity config
+          $capacitySource = Join-Path $checkoutPath "PowerBI-Deployment/zz_FabricCapacity"
+          $capacityTarget = "$(Build.ArtifactStagingDirectory)/Deploy-PowerBIWorkspace-Artifact/zz_FabricCapacity"
+
+          if (Test-Path $capacitySource) {
+              Write-Host "Copying zz_FabricCapacity..." -ForegroundColor Yellow
+              New-Item -ItemType Directory -Path $capacityTarget -Force | Out-Null
+              Copy-Item -Path "$capacitySource\*" -Destination $capacityTarget -Recurse -Force
+              Write-Host "✓ Copied zz_FabricCapacity" -ForegroundColor Green
+          }
+          else {
+              Write-Warning "zz_FabricCapacity folder not found at: $capacitySource"
+          }
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Deploy-PowerBIWorkspace-Artifact'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/Deploy-PowerBIWorkspace-Artifact'
+        artifactName: 'Deploy-PowerBIWorkspace-Artifact'
+        publishLocation: 'pipeline'
+
+# ========================================
+# STAGE 2: DEPLOY TO SANDBOX (Optional)
+# ========================================
+- stage: DeploySandbox
+  displayName: 'Deploy ${{ parameters.WorkspaceName }} to Sandbox'
+  dependsOn: Build
+  condition: and(succeeded(), eq('${{ parameters.DeploySandbox }}', 'true'))
+  pool:
+    vmImage: 'windows-latest'
+  variables:
+    - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+    - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/sandbox-variables.yml
+    - template: /${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-variables.yml
+    - name: ArtifactPath
+      value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact
+    - name: ModulePath
+      value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Modules
+    - name: ConfigFilePath
+      value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-config.yml
+    - name: ScriptsPath
+      value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Scripts
+    - name: TargetEnvironment
+      value: 'Sandbox'
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/deploy-environment-job.yml
+    parameters:
+      WorkspaceName: '${{ parameters.WorkspaceName }}'
+      Environment: 'Sandbox'
+      EnvironmentName: '$(EnvironmentName)' # From sandbox-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+      SkipCapacityAssignment: ${{ parameters.SkipCapacityAssignment }}
+
+# ========================================
+# STAGE 3: DEPLOY TO DEV
+# ========================================
+- stage: DeployDev
+  displayName: 'Deploy ${{ parameters.WorkspaceName }} to Dev'
+  dependsOn: Build
+  condition: succeeded()
+  pool:
+    vmImage: 'windows-latest'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/dev-variables.yml
+  - template: /${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-variables.yml
+  - name: ArtifactPath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact
+  - name: ModulePath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Modules
+  - name: ConfigFilePath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-config.yml
+  - name: ScriptsPath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Scripts
+  - name: TargetEnvironment
+    value: 'Dev'
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/deploy-environment-job.yml
+    parameters:
+      WorkspaceName: '${{ parameters.WorkspaceName }}'
+      Environment: 'Dev'
+      EnvironmentName: '$(EnvironmentName)' # From dev-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+      SkipCapacityAssignment: ${{ parameters.SkipCapacityAssignment }}
+
+# ========================================
+# STAGE 4: DEPLOY TO TEST
+# ========================================
+- stage: DeployTest
+  displayName: 'Deploy ${{ parameters.WorkspaceName }} to Test'
+  dependsOn: DeployDev
+  condition: succeeded()
+  pool:
+    vmImage: 'windows-latest'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/test-variables.yml
+  - template: /${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-variables.yml
+  - name: ArtifactPath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact
+  - name: ModulePath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Modules
+  - name: ConfigFilePath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-config.yml
+  - name: ScriptsPath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Scripts
+  - name: TargetEnvironment
+    value: 'Test'
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/deploy-environment-job.yml
+    parameters:
+      WorkspaceName: '${{ parameters.WorkspaceName }}'
+      Environment: 'Test'
+      EnvironmentName: '$(EnvironmentName)' # From test-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+      SkipCapacityAssignment: ${{ parameters.SkipCapacityAssignment }}
+
+# ========================================
+# STAGE 5: DEPLOY TO PROD
+# ========================================
+- stage: DeployProd
+  displayName: 'Deploy ${{ parameters.WorkspaceName }} to Prod'
+  dependsOn: DeployTest
+  condition: succeeded()
+  pool:
+    vmImage: 'windows-latest'
+  variables:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/global-variables.yml
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/Variables/prod-variables.yml
+  - template: /${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-variables.yml
+  - name: ArtifactPath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact
+  - name: ModulePath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Modules
+  - name: ConfigFilePath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/${{ parameters.WorkspaceFolderPath }}/_Metadata/workspace-config.yml
+  - name: ScriptsPath
+    value: $(Pipeline.Workspace)/Deploy-PowerBIWorkspace-Artifact/SharedResource/Scripts
+  - name: TargetEnvironment
+    value: 'Prod'
+  jobs:
+  - template: /PowerBI-Deployment/SharedResource/PipelineTemplates/deploy-environment-job.yml
+    parameters:
+      WorkspaceName: '${{ parameters.WorkspaceName }}'
+      Environment: 'Prod'
+      EnvironmentName: '$(EnvironmentName)' # From prod-variables.yml
+      UseManagedIdentity: ${{ parameters.UseManagedIdentity }}
+      SkipCapacityAssignment: ${{ parameters.SkipCapacityAssignment }}

@@ -1,0 +1,20 @@
+{
+  "_description": "Fabric/Power BI capacity configuration",
+  "capacities": [
+    {
+      "name": "Prod",
+      "premiumCapacityId": "EEC06467-0042-4ED0-A734-46424C0B7A3F",
+      "resourceGroupName": "rg-fabric-bi-001",
+      "capacityName": "fabriccapbi01",
+      "alwaysUpCapacity": false
+    },
+    {
+      "name": "NonProd",
+      "premiumCapacityId": "EEC06467-0042-4ED0-A734-46424C0B7A3F",
+      "resourceGroupName": "rg-fabric-bi-001",
+      "capacityName": "fabriccapbi01",
+      "alwaysUpCapacity": false
+    }
+  ],
+  "_note": "For pause/resume functionality, provide resourceGroupName and capacityName (or use resourceId instead). Leave empty if capacity cannot be paused/resumed (e.g., Premium P/EM SKU)."
+}

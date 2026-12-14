@@ -1,0 +1,103 @@
+# Reusable template for resolving repository base path dynamically
+# This template sets the RepositoryBasePath variable for use in subsequent steps
+#
+# Usage:
+#   - template: resolve-repository-path.yml
+#
+# After this template runs, use $(RepositoryBasePath) in all file paths
+
+steps:
+- task: PowerShell@2
+  displayName: 'Resolve Repository Base Path'
+  inputs:
+    targetType: 'inline'
+    script: |
+      # Dynamic path resolution for different repository structures
+      # This allows the pipeline to work with PowerBI-Deployment, PowerBI-Deployment, etc.
+      
+      $sourcesDir = "$(Build.SourcesDirectory)"
+      $repoBasePath = $null
+      
+      # Try to read from config file first
+      $configPaths = @(
+        "$sourcesDir/PowerBI-Deployment/zz_DevOps-Config/devops-devops-resources.json",
+        "$sourcesDir/PowerBI-Deployment/zz_DevOps-Config/devops-devops-resources.json",
+        "$sourcesDir/PowerBI-Project/zz_DevOps-Config/devops-devops-resources.json"
+      )
+      
+      foreach ($configPath in $configPaths) {
+        if (Test-Path $configPath) {
+          try {
+            $config = Get-Content $configPath -Raw | ConvertFrom-Json
+            if ($config.repositoryPaths -and $config.repositoryPaths.basePath -and $config.repositoryPaths.basePath.value) {
+              $configuredPath = $config.repositoryPaths.basePath.value
+              if (-not [string]::IsNullOrWhiteSpace($configuredPath)) {
+                $testPath = "$sourcesDir/$configuredPath/SharedResource/Scripts"
+                if (Test-Path $testPath) {
+                  $repoBasePath = $configuredPath
+                  Write-Host "✓ Using configured path from config: $repoBasePath" -ForegroundColor Green
+                  break
+                }
+              }
+            }
+          } catch {
+            Write-Warning "Failed to parse config: $_"
+          }
+        }
+      }
+      
+      # If not found in config, try auto-detection
+      if ([string]::IsNullOrEmpty($repoBasePath)) {
+        Write-Host "Auto-detecting repository base path..." -ForegroundColor Yellow
+        
+        # Try common paths in order
+        $possiblePaths = @("PowerBI-Deployment", "PowerBI-Deployment", "PowerBI-Project")
+        
+        foreach ($path in $possiblePaths) {
+          $testPath = "$sourcesDir/$path/SharedResource/Scripts"
+          if (Test-Path $testPath) {
+            $repoBasePath = $path
+            Write-Host "✓ Auto-detected repository base path: $repoBasePath" -ForegroundColor Green
+            break
+          }
+        }
+        
+        # If still not found, search for SharedResource folder
+        if ([string]::IsNullOrEmpty($repoBasePath)) {
+          Write-Host "Searching for SharedResource folder..." -ForegroundColor Yellow
+          $sharedResourceDirs = Get-ChildItem -Path $sourcesDir -Directory -Recurse -Filter "SharedResource" -ErrorAction SilentlyContinue | Select-Object -First 1
+          
+          if ($null -ne $sharedResourceDirs) {
+            $scriptsPath = Join-Path $sharedResourceDirs.FullName "Scripts"
+            if (Test-Path $scriptsPath) {
+              # Get the parent directory name (should be the base path)
+              $parentDir = Split-Path $sharedResourceDirs.FullName -Parent
+              $repoBasePath = Split-Path $parentDir -Leaf
+              Write-Host "✓ Found repository base path from SharedResource: $repoBasePath" -ForegroundColor Green
+            }
+          }
+        }
+      }
+      
+      # Validate the resolved path
+      if ([string]::IsNullOrEmpty($repoBasePath)) {
+        Write-Error "##[error]Failed to resolve repository base path."
+        Write-Error "##[error]Searched in: $sourcesDir"
+        Write-Error "##[error]Please ensure the repository contains a folder with 'SharedResource/Scripts' directory"
+        Write-Error "##[error]Or configure repositoryPaths.basePath.value in devops-devops-resources.json"
+        exit 1
+      }
+      
+      # Validate the path exists
+      $validationPath = "$sourcesDir/$repoBasePath/SharedResource/Scripts"
+      if (-not (Test-Path $validationPath)) {
+        Write-Error "##[error]Resolved path '$repoBasePath' does not contain 'SharedResource/Scripts'"
+        Write-Error "##[error]Validation path: $validationPath"
+        exit 1
+      }
+      
+      # Set pipeline variable for use in subsequent steps
+      Write-Host "##vso[task.setvariable variable=RepositoryBasePath]$repoBasePath"
+      Write-Host "##[section]Repository Base Path: $repoBasePath" -ForegroundColor Cyan
+      Write-Host "Full path: $sourcesDir/$repoBasePath" -ForegroundColor Gray
+
